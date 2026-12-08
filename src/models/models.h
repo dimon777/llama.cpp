@@ -3199,6 +3199,9 @@ struct llama_model_qwen4exp : public llama_model_base {
             int64_t          n_kv        = 0;
             int64_t          n_pool      = 0;
             bool             ring        = false;   // the K/V cache keeps its newest rows only
+            ggml_tensor *    live_pick   = nullptr; // F32 [n_top_pool, n_tokens] 1 for a visible block
+            ggml_tensor *    dev_k       = nullptr; // the pager's cache in device memory, if this graph reads it
+            ggml_tensor *    dev_v       = nullptr;
         };
         qsa_page page;
 

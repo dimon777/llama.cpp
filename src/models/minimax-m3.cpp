@@ -667,7 +667,9 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                 const int64_t n_own = llm_graph_input_msa::page_n_own(n_tokens, blk);
                 inp->page_blk_live  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nblk, n_tokens);
                 inp->page_tail_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, blk*n_own, page_hkv);
-                if (page_dev_k) {
+                // a read that may pick more blocks than the device cache holds goes through the host cache
+                const int64_t n_picked = std::min<int64_t>((int64_t) std::min<int64_t>(mm.msa_p.topk_blocks, nblk)*n_tokens, nblk)*page_hkv;
+                if (page_dev_k && n_picked <= (int64_t) llama_kv_pager_dev_slots(pager)) {
                     inp->page_tail_devrow = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, blk, page_hkv*n_tokens);
                     inp->page_dev_tail    = llama_kv_pager_dev_tail_first(pager);
                 } else {
@@ -814,10 +816,12 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     }
 
                     ggml_tensor * idx_f = ggml_scale(ctx0, ggml_cast(ctx0, idx, GGML_TYPE_F32), (float) blk);
+                    // a read that may pick more blocks than the device cache holds goes through the host cache
+                    const bool page_dev_use = msa->page_tail_devrow != nullptr;
 
                     // the cells of the picks' positions: [n_pick, Hd, T]. with a device cache only to compare
                     ggml_tensor * cs = nullptr;
-                    if (!page_dev_k || verify) {
+                    if (!page_dev_use || verify) {
                         ggml_tensor * tj = ggml_add(ctx0,
                                 ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, idx_f, 1, K*Hd*T), blk, K*Hd*T, 1, 1),
                                 ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) blk, 1.0f), blk, 1));
@@ -836,14 +840,14 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
                     // the first cell of each pick: [K, Hd, T]
                     ggml_tensor * first = nullptr;
-                    if (page_dev_k) {
+                    if (page_dev_use) {
                         first = ggml_get_rows(ctx0,
                                 ggml_reshape_3d(ctx0, msa->pos_slot_f, 1, n_ps, 1),
                                 ggml_cast(ctx0, ggml_reshape_2d(ctx0, idx_f, K*Hd*T, 1), GGML_TYPE_I32));
                         first = ggml_reshape_3d(ctx0, first, K, Hd, T);
                     }
 
-                    if (page_dev_k) {
+                    if (page_dev_use) {
                         // the picked blocks stay in the pager's device cache, and one read serves all groups: only
                         // where each block is crosses from the host. C = Hd*T columns, one per token and group
                         const int64_t C      = Hd*T;

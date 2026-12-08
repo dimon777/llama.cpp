@@ -991,6 +991,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
         ggml_tensor * live      = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
         page.live = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+        page.live_pick = ggml_reshape_2d(ctx0, live, n_top_pool, n_tokens);
 
         return nullptr;
     }
@@ -1131,35 +1132,83 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             cells_1d = ggml_cast(ctx0, ggml_clamp(ctx0, ggml_cast(ctx0, cells_1d, GGML_TYPE_F32), 0.0f, (float) (page.n_kv - 1)), GGML_TYPE_I32);
         }
 
-        // the picked blocks come from the pager. the incomplete tail of each token, which holds
-        // the newest cells, is still in the cache
-        ggml_tensor * kv = llama_kv_pager_build_get(ctx0, page.pager, page.cells, page.live, stored,
-                ggml_get_rows(ctx0, k2, page.tail_rows), ggml_get_rows(ctx0, v2, page.tail_rows), n_blocks_max,
-                verify ? ggml_get_rows(ctx0, k2, cells_1d) : nullptr,
-                verify ? ggml_get_rows(ctx0, v2, cells_1d) : nullptr, page.il);
+        ggml_tensor * tail_k = ggml_get_rows(ctx0, k2, page.tail_rows);
+        ggml_tensor * tail_v = ggml_get_rows(ctx0, v2, page.tail_rows);
+        ggml_tensor * ver_k  = verify ? ggml_get_rows(ctx0, k2, cells_1d) : nullptr;
+        ggml_tensor * ver_v  = verify ? ggml_get_rows(ctx0, v2, cells_1d) : nullptr;
 
         // per token: its picks, its tail, then padding, as flash attention takes whole strides of keys
         const int64_t n_all = GGML_PAD(n_pick + n_tail, 256);
         const int64_t n_pad = n_all - n_pick - n_tail;
+        ggml_tensor * pad   = n_pad > 0 ? ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, n_tokens), 0.0f) : nullptr;
+
+        // the picked blocks come from the pager. the incomplete tail of each token, which holds
+        // the newest cells, is still in the cache
+        // a read that may pick more blocks than the pager's device cache holds goes through its host cache
+        const bool dev = page.dev_k != nullptr && n_blocks_max <= (int64_t) llama_kv_pager_dev_slots(page.pager);
+        ggml_tensor * kv      = nullptr; // K rows, then V rows
+        ggml_tensor * rows    = nullptr;
+        ggml_tensor * k_src   = nullptr;
+        ggml_tensor * v_src   = nullptr;
+        size_t        nb_v    = 0;       // where the V rows start
+        if (dev) {
+            // the picked blocks stay in the device cache: only where each one is crosses from the host. the
+            // tail rows go next to them, token after token
+            const int64_t kpool  = hparams.indexer_kpool;
+            const int64_t n_top  = n_pick/kpool;
+            const int64_t tail_r = llama_kv_pager_dev_tail_first(page.pager);
+            const size_t  nb_row = page.dev_k->nb[1];
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_k, ggml_view_2d(ctx0, page.dev_k, n_row, n_tail*n_tokens, nb_row, tail_r*nb_row)));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_v, ggml_view_2d(ctx0, page.dev_v, n_row, n_tail*n_tokens, nb_row, tail_r*nb_row)));
+
+            // the first cell of each pick
+            ggml_tensor * first = ggml_cont(ctx0, ggml_view_2d(ctx0, page.cells, 1, n_top*n_tokens, kpool*sizeof(int32_t), 0));
+            ggml_tensor * at = llama_kv_pager_build_slots_dev(ctx0, page.pager,
+                    ggml_reshape_2d(ctx0, first, n_top, n_tokens), page.live_pick, stored, ver_k, ver_v, page.il);
+
+            // row lists: a pick's cells follow its first. a skipped pick, an absent tail cell and padding
+            // read some row under a -inf mask
+            rows = ggml_add(ctx0,
+                    ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, at, 1, n_top*n_tokens), kpool, n_top*n_tokens, 1, 1),
+                    ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) kpool, 1.0f), kpool, 1));
+            rows = ggml_reshape_2d(ctx0, rows, n_pick, n_tokens);
+            if (n_tail > 0) {
+                ggml_tensor * tail_at = ggml_arange(ctx0, (float) tail_r, (float) (tail_r + n_tail*n_tokens), 1.0f);
+                rows = ggml_concat(ctx0, rows, ggml_reshape_2d(ctx0, tail_at, n_tail, n_tokens), 0);
+            }
+            if (pad) {
+                rows = ggml_concat(ctx0, rows, pad, 0);
+            }
+            rows  = ggml_cast(ctx0, rows, GGML_TYPE_I32);
+            k_src = page.dev_k;
+            v_src = page.dev_v;
+        } else {
+            kv = llama_kv_pager_build_get(ctx0, page.pager, page.cells, page.live, stored, tail_k, tail_v, n_blocks_max, ver_k, ver_v, page.il);
+            k_src = kv;
+            v_src = kv;
+            nb_v  = kv->nb[2];
+        }
 
         // a tail cell is live unless it is the n_kv sentinel
         ggml_tensor * live_tail = ggml_clamp(ctx0,
                 ggml_scale_bias(ctx0, ggml_cast(ctx0, page.tail, GGML_TYPE_F32), -1.0f, (float) page.n_kv), 0.0f, 1.0f);
         ggml_tensor * live = ggml_concat(ctx0, page.live, live_tail, 0);
-        if (n_pad > 0) {
-            live = ggml_concat(ctx0, live, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, n_tokens), 0.0f), 0);
+        if (pad) {
+            live = ggml_concat(ctx0, live, pad, 0);
         }
 
-        ggml_tensor * rows = llama_kv_pager_build_rows(ctx0, page.pager, kv, live, page.il);
+        if (!dev) {
+            rows = llama_kv_pager_build_rows(ctx0, page.pager, kv, live, page.il);
+        }
 
         // log maps 1 to 0 and 0 to -inf
         ggml_tensor * mask = ggml_cast(ctx0, ggml_log(ctx0, live), GGML_TYPE_F16);
         mask = ggml_reshape_4d(ctx0, mask, n_all, 1, 1, n_tokens);
         cb(mask, "kq_mask_qsa_paged", il);
 
-        const size_t  nb_head = ggml_row_size(kv->type, k->ne[0]);
-        ggml_tensor * k_sel   = ggml_view_3d(ctx0, kv, k->ne[0], k->ne[1], kv->ne[1], nb_head, kv->nb[1], 0);
-        ggml_tensor * v_sel   = ggml_view_3d(ctx0, kv, v->ne[0], v->ne[1], kv->ne[1], nb_head, kv->nb[1], kv->nb[2]);
+        const size_t  nb_head = ggml_row_size(k_src->type, k->ne[0]);
+        ggml_tensor * k_sel   = ggml_view_3d(ctx0, k_src, k->ne[0], k->ne[1], k_src->ne[1], nb_head, k_src->nb[1], 0);
+        ggml_tensor * v_sel   = ggml_view_3d(ctx0, v_src, v->ne[0], v->ne[1], v_src->ne[1], nb_head, v_src->nb[1], nb_v);
 
         // one query per row list
         ggml_tensor * cur = build_attn_mha(q, k_sel, v_sel, mask, rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
@@ -1222,6 +1271,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             page.n_kv        = inp_kpool->n_kv;
             page.n_pool      = inp_kpool->pool_cells->ne[0];
             page.ring        = inp->mctx->get_n_ring() > 0;
+
+            // attention can read the pager's device cache in place. the cache is in the memory of the first
+            // device that asks: a layer on another device gets none and reads through the host cache
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(k->view_src->buffer);
+            const int64_t n_tail = (int64_t) (inp_kpool->kpool - 1)*cparams.n_ubatch;
+            page.dev_k = llama_kv_pager_dev_k(page.pager, buft, n_tail);
+            page.dev_v = llama_kv_pager_dev_v(page.pager, buft, n_tail);
         }
     }
     // a ring cache has no row for most cells, so nothing but the pager can attend over it

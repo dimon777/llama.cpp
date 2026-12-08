@@ -21,7 +21,8 @@
 //   LLAMA_KV_PAGER_SLOTS=N    blocks the cache holds (default 16384)
 //   LLAMA_KV_PAGER_VRAM_SLOTS=N  blocks of a second cache in the memory of the device that runs attention, in front
 //                             of the first. attention reads its rows in place, so a block found there is not
-//                             copied anywhere. for graphs that support it (see llama_kv_pager_dev_k)
+//                             copied anywhere. a batch that may pick more blocks than it holds uses the first
+//                             cache alone
 //   LLAMA_KV_PAGER_DIRECT=1   file store bypasses the page cache
 //   LLAMA_KV_PAGER_THREADS=N  threads that read and write the file store at once (default 16)
 //   LLAMA_KV_PAGER_VERIFY=1   compare the paged rows with the K/V cache tensor, for decoding without a window
@@ -103,6 +104,9 @@ ggml_tensor * llama_kv_pager_build_rows(
 // another buffer type or with less room
 ggml_tensor * llama_kv_pager_dev_k(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail);
 ggml_tensor * llama_kv_pager_dev_v(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail);
+
+// blocks the device cache holds, 0 without one. a graph whose read may pick more uses the host cache
+uint32_t llama_kv_pager_dev_slots(const llama_kv_pager * pager);
 
 // where the rows that are not in a block go: copy them to rows [first, first + n_tail) of both tensors before
 // the attention that uses the row list below

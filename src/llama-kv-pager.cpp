@@ -560,6 +560,10 @@ int64_t llama_kv_pager_dev_tail_first(const llama_kv_pager * pager) {
     return (int64_t) pager->dev_slots*pager->geo.block_cells;
 }
 
+uint32_t llama_kv_pager_dev_slots(const llama_kv_pager * pager) {
+    return pager->dev_k != nullptr ? pager->dev_slots : 0;
+}
+
 // src: first, live, after or first, [verify_k, verify_v]
 static void pager_op_slots_dev(ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_UNUSED(nth);
@@ -772,6 +776,10 @@ ggml_tensor * llama_kv_pager_dev_v(llama_kv_pager *, ggml_backend_buffer_type_t,
 }
 
 int64_t llama_kv_pager_dev_tail_first(const llama_kv_pager *) {
+    return 0;
+}
+
+uint32_t llama_kv_pager_dev_slots(const llama_kv_pager *) {
     return 0;
 }
 
