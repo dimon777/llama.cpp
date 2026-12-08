@@ -3138,6 +3138,8 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_kv_pager;
+
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
@@ -3183,6 +3185,22 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int   il);
+
+        // QSA through the K/V pager, see llama-kv-pager.h. set per layer by build_layer_attn
+        struct qsa_page {
+            llama_kv_pager * pager       = nullptr;
+            int              il          = 0;       // this layer among the paged layers
+            ggml_tensor *    cells       = nullptr; // I32 [kpool*n_top_pool, n_tokens] cells of the picked blocks, by build_qsa_sel
+            ggml_tensor *    live        = nullptr; // F32 [kpool*n_top_pool, n_tokens] 1 for the cells of a visible block
+            ggml_tensor *    fresh_cells = nullptr; // I32 [kpool*n_fresh] cells of the blocks to store
+            ggml_tensor *    fresh_rows  = nullptr; // I32 [kpool*n_fresh] their rows in the K/V cache
+            ggml_tensor *    tail        = nullptr; // I32 [kpool - 1, n_tokens] cells of the incomplete tail
+            ggml_tensor *    tail_rows   = nullptr; // I32 [(kpool - 1)*n_tokens] their rows in the K/V cache
+            int64_t          n_kv        = 0;
+            int64_t          n_pool      = 0;
+            bool             ring        = false;   // the K/V cache keeps its newest rows only
+        };
+        qsa_page page;
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(

@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* rows of a ring attention cache, see llama_kv_cache */
+                 uint32_t   attn_n_ring = 0);
 
     ~llama_memory_hybrid() = default;
 

@@ -16,6 +16,7 @@
 #include "llama-kv-cache-dsv4.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
+#include "llama-kv-pager.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -3526,6 +3527,30 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        // with a K/V pager the attention layers read old rows from its store, so the cache can
+                        // keep a window of the newest ones. only if every attention layer can be paged
+                        uint32_t attn_n_ring = 0;
+                        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0) {
+                            attn_n_ring = llama_kv_pager_window(cparams.n_ubatch + hparams.indexer_kpool);
+                            bool can_page = cparams.flash_attn && cparams.n_seq_max == 1 &&
+                                params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16 &&
+                                params.ctx_type != LLAMA_CONTEXT_TYPE_MTP;
+                            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                                can_page = can_page && (hparams.is_recr(il) || hparams.dsv4_compress_ratios[il] == hparams.indexer_kpool);
+                            }
+                            if (attn_n_ring > 0 && !can_page) {
+                                LLAMA_LOG_WARN("%s: LLAMA_KV_PAGER_WINDOW ignored, it needs flash attention, an F16 cache and one sequence\n", __func__);
+                                attn_n_ring = 0;
+                            }
+                            if (attn_n_ring >= cparams.n_ctx_seq) {
+                                attn_n_ring = 0;
+                            }
+                            if (attn_n_ring > 0) {
+                                LLAMA_LOG_INFO("%s: K/V cache keeps the newest %u of %u cells, older rows come from the K/V pager\n",
+                                        __func__, attn_n_ring, cparams.n_ctx_seq);
+                            }
+                        }
+
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3546,7 +3571,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* attn_n_ring       */ attn_n_ring);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

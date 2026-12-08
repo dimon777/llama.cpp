@@ -1,0 +1,80 @@
+#pragma once
+
+#include "ggml.h"
+
+#include <cstdint>
+
+// llama_kv_pager
+//
+// Serves the K/V rows of sparse attention blocks from a bounded block cache in front of a store that
+// holds the whole history (MFlashKV, https://github.com/dimon777/MFlashKV). A block is the K and V
+// rows of a group of consecutive cells of one layer. The graph writes each block when it completes and
+// reads the blocks its indexer picks, so attention never needs the full K/V cache tensor.
+//
+// Enabled by LLAMA_KV_PAGER=mem or LLAMA_KV_PAGER=file:<path> in a build with LLAMA_MFLASHKV_DIR set.
+//   LLAMA_KV_PAGER_SLOTS=N    blocks the cache holds (default 16384)
+//   LLAMA_KV_PAGER_DIRECT=1   file store bypasses the page cache
+//   LLAMA_KV_PAGER_THREADS=N  threads that read and write the file store at once (default 16)
+//   LLAMA_KV_PAGER_VERIFY=1   compare the paged rows with the K/V cache tensor, for decoding without a window
+//   LLAMA_KV_PAGER_WINDOW=N   keep the K/V rows of the newest N cells only: the K/V cache tensors shrink from
+//                             the context size to N rows, and a sequence can then only be removed as a whole
+
+struct llama_kv_pager;
+
+struct llama_kv_pager_geometry {
+    uint32_t block_cells; // cells per block
+    uint32_t row_elems;   // F16 elements of one cell's K row, V rows have the same size
+    uint32_t n_layer;     // layers that are paged, the il of the calls below counts them
+};
+
+// whether LLAMA_KV_PAGER asks for a pager in this build
+bool llama_kv_pager_enabled();
+
+// rows of the K/V cache tensors asked for by LLAMA_KV_PAGER_WINDOW, at least n_min. 0 keeps a row per cell
+uint32_t llama_kv_pager_window(uint32_t n_min);
+
+// the process-wide pager, or nullptr when it is disabled or was created with another geometry
+llama_kv_pager * llama_kv_pager_get(const llama_kv_pager_geometry & geo);
+
+bool llama_kv_pager_verify(const llama_kv_pager * pager);
+
+// store the blocks listed in cells, I32 [block_cells*n], from their rows, F32 [row_elems, block_cells*n]
+// an entry that repeats one cell is padding and is skipped
+// returns a tensor that later reads take as an input, to run after this write
+ggml_tensor * llama_kv_pager_build_put(
+        ggml_context   * ctx,
+        llama_kv_pager * pager,
+        ggml_tensor    * k_rows,
+        ggml_tensor    * v_rows,
+        ggml_tensor    * cells,
+        int              il);
+
+// reads the blocks that the tokens of a ubatch picked, each block once
+// cells:  I32 [block_cells*n_picks, n_tokens], the member cells of each token's picks
+// live:   F32 of the same shape, a pick whose first entry is zero is skipped
+// tail_k, tail_v: F32 [row_elems, n_tail*n_tokens], rows that are not in a block yet
+// verify_k, verify_v: optional F32 [row_elems, block_cells*n_picks*n_tokens] rows to compare with
+// returns F16 [row_elems, block_cells*n_blocks_max + n_tail*n_tokens, 2]: K rows, then V rows, the blocks
+// first and the tail rows last. n_blocks_max bounds the distinct live blocks
+ggml_tensor * llama_kv_pager_build_get(
+        ggml_context   * ctx,
+        llama_kv_pager * pager,
+        ggml_tensor    * cells,
+        ggml_tensor    * live,
+        ggml_tensor    * after,
+        ggml_tensor    * tail_k,
+        ggml_tensor    * tail_v,
+        int64_t          n_blocks_max,
+        ggml_tensor    * verify_k,
+        ggml_tensor    * verify_v,
+        int              il);
+
+// the rows of kv, the result of llama_kv_pager_build_get, that each token attends to, for ggml_flash_attn_ext_rows
+// live: F32 [n_all, n_tokens], per token its picks' cells, then its n_tail tail rows, then padding
+// returns I32 [n_all, n_tokens], -1 where live is zero
+ggml_tensor * llama_kv_pager_build_rows(
+        ggml_context   * ctx,
+        llama_kv_pager * pager,
+        ggml_tensor    * kv,
+        ggml_tensor    * live,
+        int              il);

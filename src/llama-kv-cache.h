@@ -116,7 +116,10 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // keep the K/V rows of the newest n_ring cells only, cell i in row i % n_ring. the cell bookkeeping
+        // still covers kv_size cells: for graphs that read older rows elsewhere (see llama-kv-pager.h)
+                     uint32_t   n_ring = 0);
 
     ~llama_kv_cache() = default;
 
@@ -158,6 +161,8 @@ public:
     //
 
     uint32_t get_size()     const;
+    uint32_t get_n_ring()   const; // rows of a ring cache, 0 if the cache has a row per cell
+    uint32_t get_ring_first() const; // the oldest cell of a ring cache that still has its row
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
@@ -303,6 +308,9 @@ private:
 
     const bool is_indexer = false;
 
+    uint32_t n_ring   = 0;
+    uint32_t ring_end = 0; // one past the newest cell written
+
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
@@ -428,6 +436,8 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_ring() const;
+    uint32_t get_ring_first() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

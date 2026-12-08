@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-kv-pager.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -737,6 +738,79 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+        if (page_tail_rows) {
+            set_input_page();
+        }
+    }
+
+    // where the K/V pager finds the rows that are still in the K/V cache, see llama-kv-pager.h
+    void set_input_page() {
+        const int32_t n_ring = (int32_t) mctx->get_attn()->get_n_ring();
+        const int32_t cells  = (int32_t) n_kv; // absent cells carry this sentinel
+        // any row will do for an absent cell, it is masked or skipped
+        auto row = [&](int32_t cell) {
+            return cell >= cells ? 0 : n_ring > 0 ? cell % n_ring : cell;
+        };
+
+        const int32_t * tail     = (const int32_t *) tail_idxs->data;
+        int32_t *       tail_out = (int32_t *) page_tail_rows->data;
+        for (int64_t i = 0; i < ggml_nelements(tail_idxs); ++i) {
+            tail_out[i] = row(tail[i]);
+        }
+
+        const int32_t * fresh     = (const int32_t *) new_pool_idxs->data;
+        int32_t *       fresh_out = (int32_t *) page_fresh_cells->data;
+        int32_t *       rows_out  = (int32_t *) page_fresh_rows->data;
+        const uint32_t  n_fresh   = (uint32_t) (page_fresh_cells->ne[0]/kpool);
+
+        if (n_ring == 0) {
+            // every block that is pooled again is stored again, its cells may have changed
+            GGML_ASSERT(n_fresh == n_new);
+            for (uint32_t b = 0; b < n_new; ++b) {
+                const int32_t * c = fresh + (size_t) b*kpool;
+                bool ok = true;
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    ok = ok && c[k] < cells;
+                }
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    // a block that repeats one cell is not stored
+                    fresh_out[(size_t) b*kpool + k] = ok ? c[k] : c[0];
+                    rows_out [(size_t) b*kpool + k] = row(c[k]);
+                }
+            }
+            return;
+        }
+
+        // a ring cache places a sequence in consecutive cells, so a block's rows change only when this
+        // ubatch writes one of its cells. such a block has all of its rows in the ring
+        int64_t cur_min = INT64_MAX;
+        const int64_t * cur = (const int64_t *) k_idxs->data;
+        for (int64_t i = 0; i < k_idxs->ne[0]; ++i) {
+            cur_min = std::min(cur_min, cur[i]);
+        }
+        const int32_t first = (int32_t) mctx->get_attn()->get_ring_first();
+
+        uint32_t n = 0;
+        for (uint32_t b = 0; b < n_new; ++b) {
+            const int32_t * c = fresh + (size_t) b*kpool;
+            bool ok      = kpool < 2 || c[0] != c[1];
+            bool written = false;
+            for (uint32_t k = 0; k < kpool; ++k) {
+                ok      = ok && c[k] < cells && c[k] >= first;
+                written = written || c[k] >= cur_min;
+            }
+            if (!ok || !written) {
+                continue;
+            }
+            GGML_ASSERT(n < n_fresh);
+            for (uint32_t k = 0; k < kpool; ++k) {
+                fresh_out[(size_t) n*kpool + k] = c[k];
+                rows_out [(size_t) n*kpool + k] = row(c[k]);
+            }
+            n++;
+        }
+        std::fill(fresh_out + (size_t) n*kpool, fresh_out + (size_t) n_fresh*kpool, 0);
+        std::fill(rows_out  + (size_t) n*kpool, rows_out  + (size_t) n_fresh*kpool, 0);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -769,6 +843,11 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+
+    // only with a K/V pager
+    ggml_tensor * page_tail_rows   = nullptr; // I32 [(kpool - 1)*n_tokens] K/V cache row of each tail cell
+    ggml_tensor * page_fresh_cells = nullptr; // I32 [kpool*n_fresh]        cells of the blocks to store, padding repeats one cell
+    ggml_tensor * page_fresh_rows  = nullptr; // I32 [kpool*n_fresh]        K/V cache row of each of their cells
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -816,6 +895,19 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->new_pool_rep);
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
+
+    if (llama_kv_pager_enabled()) {
+        inp->page_tail_rows   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (kpool - 1)*n_tokens);
+        // n_new covers pooling a whole context again. with a ring cache only the blocks that this ubatch
+        // writes are stored, see set_input_page
+        const uint32_t n_fresh = mctx_hyb->get_attn()->get_n_ring() > 0 ? n_tokens/kpool + 2 : inp->n_new;
+        inp->page_fresh_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*n_fresh);
+        inp->page_fresh_rows  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*n_fresh);
+        for (ggml_tensor * t : { inp->page_tail_rows, inp->page_fresh_cells, inp->page_fresh_rows }) {
+            ggml_set_input(t);
+            ggml_build_forward_expand(gf, t);
+        }
+    }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -889,6 +981,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
+
+    if (page.pager) {
+        // the pager reads the picked blocks, so the mask over the cache is not built
+        // an invisible pick scores -inf and a padded one has sentinel cells, both are dropped by live
+        page.cells = ggml_get_rows(ctx0, inp_kpool->pool_idxs, ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
+        page.cells = ggml_reshape_2d(ctx0, page.cells, kpool*n_top_pool, n_tokens);
+
+        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
+        ggml_tensor * live      = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+        page.live = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+
+        return nullptr;
+    }
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -1002,6 +1107,67 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
+    if (page.pager) {
+        // one row per cell: [n_embd_head*n_head_kv, n_kv]
+        const int64_t n_row = k->ne[0]*k->ne[1];
+        ggml_tensor * k2 = ggml_reshape_2d(ctx0, k, n_row, k->ne[2]);
+        ggml_tensor * v2 = ggml_reshape_2d(ctx0, v, n_row, v->ne[2]);
+
+        // every block completed by this ubatch goes to the store, after its rows reach the cache
+        ggml_tensor * stored = llama_kv_pager_build_put(ctx0, page.pager,
+                ggml_get_rows(ctx0, k2, page.fresh_rows), ggml_get_rows(ctx0, v2, page.fresh_rows), page.fresh_cells, page.il);
+        ggml_build_forward_expand(gf, stored);
+
+        const int64_t n_pick = page.cells->ne[0]; // cells per token
+        const int64_t n_tail = page.tail->ne[0];
+        // a token's picks are distinct blocks, and no token picks more blocks than there are
+        const int64_t n_blocks_max = std::min<int64_t>(n_pick/hparams.indexer_kpool*n_tokens, page.n_pool);
+
+        // comparing takes a copy of every picked row, so only single tokens are compared
+        const bool verify = llama_kv_pager_verify(page.pager) && !page.ring && n_tokens == 1;
+        ggml_tensor * cells_1d = verify ? ggml_reshape_1d(ctx0, page.cells, n_pick*n_tokens) : nullptr;
+        if (verify) {
+            // absent cells carry the n_kv sentinel: read a live row for them, they are not compared
+            cells_1d = ggml_cast(ctx0, ggml_clamp(ctx0, ggml_cast(ctx0, cells_1d, GGML_TYPE_F32), 0.0f, (float) (page.n_kv - 1)), GGML_TYPE_I32);
+        }
+
+        // the picked blocks come from the pager. the incomplete tail of each token, which holds
+        // the newest cells, is still in the cache
+        ggml_tensor * kv = llama_kv_pager_build_get(ctx0, page.pager, page.cells, page.live, stored,
+                ggml_get_rows(ctx0, k2, page.tail_rows), ggml_get_rows(ctx0, v2, page.tail_rows), n_blocks_max,
+                verify ? ggml_get_rows(ctx0, k2, cells_1d) : nullptr,
+                verify ? ggml_get_rows(ctx0, v2, cells_1d) : nullptr, page.il);
+
+        // per token: its picks, its tail, then padding, as flash attention takes whole strides of keys
+        const int64_t n_all = GGML_PAD(n_pick + n_tail, 256);
+        const int64_t n_pad = n_all - n_pick - n_tail;
+
+        // a tail cell is live unless it is the n_kv sentinel
+        ggml_tensor * live_tail = ggml_clamp(ctx0,
+                ggml_scale_bias(ctx0, ggml_cast(ctx0, page.tail, GGML_TYPE_F32), -1.0f, (float) page.n_kv), 0.0f, 1.0f);
+        ggml_tensor * live = ggml_concat(ctx0, page.live, live_tail, 0);
+        if (n_pad > 0) {
+            live = ggml_concat(ctx0, live, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, n_tokens), 0.0f), 0);
+        }
+
+        ggml_tensor * rows = llama_kv_pager_build_rows(ctx0, page.pager, kv, live, page.il);
+
+        // log maps 1 to 0 and 0 to -inf
+        ggml_tensor * mask = ggml_cast(ctx0, ggml_log(ctx0, live), GGML_TYPE_F16);
+        mask = ggml_reshape_4d(ctx0, mask, n_all, 1, 1, n_tokens);
+        cb(mask, "kq_mask_qsa_paged", il);
+
+        const size_t  nb_head = ggml_row_size(kv->type, k->ne[0]);
+        ggml_tensor * k_sel   = ggml_view_3d(ctx0, kv, k->ne[0], k->ne[1], kv->ne[1], nb_head, kv->nb[1], 0);
+        ggml_tensor * v_sel   = ggml_view_3d(ctx0, kv, v->ne[0], v->ne[1], kv->ne[1], nb_head, kv->nb[1], kv->nb[2]);
+
+        // one query per row list
+        ggml_tensor * cur = build_attn_mha(q, k_sel, v_sel, mask, rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        cb(cur, "kqv_out", il);
+
+        return cur;
+    }
+
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
     GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
@@ -1031,6 +1197,35 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+
+    // page the K/V blocks when the cache layout allows it: one stream of unrotated F16 rows
+    page = {};
+    if (qsa && inp_kpool->page_tail_rows && cparams.flash_attn && !inp->self_k_rot[il] && !inp->self_v_rot[il]) {
+        const ggml_tensor * k = inp->mctx->get_k(ctx0, il);
+        const ggml_tensor * v = inp->mctx->get_v(ctx0, il);
+        if (k->ne[3] == 1 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && k->ne[0]*k->ne[1] == v->ne[0]*v->ne[1]) {
+            // the store numbers the paged layers only
+            uint32_t n_paged = 0;
+            for (int i = 0; i < n_layer; ++i) {
+                if (i == il) {
+                    page.il = (int) n_paged;
+                }
+                n_paged += hparams.dsv4_compress_ratios[i] > 0 ? 1 : 0;
+            }
+            page.pager = llama_kv_pager_get({(uint32_t) inp_kpool->kpool, (uint32_t) (k->ne[0]*k->ne[1]), n_paged});
+        }
+        if (page.pager) {
+            page.fresh_cells = inp_kpool->page_fresh_cells;
+            page.fresh_rows  = inp_kpool->page_fresh_rows;
+            page.tail        = inp_kpool->tail_idxs;
+            page.tail_rows   = inp_kpool->page_tail_rows;
+            page.n_kv        = inp_kpool->n_kv;
+            page.n_pool      = inp_kpool->pool_cells->ne[0];
+            page.ring        = inp->mctx->get_n_ring() > 0;
+        }
+    }
+    // a ring cache has no row for most cells, so nothing but the pager can attend over it
+    GGML_ASSERT(page.pager != nullptr || inp->mctx->get_n_ring() == 0);
 
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
 
@@ -1075,7 +1270,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (sel) {
+    if (sel || page.pager) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
     } else {
         cur = build_attn(inp,

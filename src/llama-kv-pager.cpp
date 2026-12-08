@@ -1,0 +1,439 @@
+#include "llama-kv-pager.h"
+
+#include "llama-impl.h"
+
+#ifdef LLAMA_KV_PAGER
+
+#include "mflashkv/kvcache.hpp"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace mflashkv;
+
+struct llama_kv_pager {
+    // one per layer, the userdata of that layer's ops
+    struct layer {
+        llama_kv_pager * pager;
+        uint32_t         il;
+        // left by the last read for the row list that follows it
+        std::vector<int32_t> pick_block; // each pick's block in the read's output, -1 when it is not live
+        uint32_t             n_blocks = 0;
+    };
+
+    llama_kv_pager_geometry geo;
+    uint32_t row_bytes   = 0; // one cell's K row
+    uint32_t block_bytes = 0; // K rows, then V rows, padded to whole pages
+    bool     verify      = false;
+
+    std::unique_ptr<kvcache::Store>      store;
+    std::unique_ptr<kvcache::BlockCache> cache;
+    std::vector<layer>                   layers;
+
+    uint64_t n_get      = 0; // blocks read by attention
+    uint64_t n_verified = 0; // rows compared with the K/V cache
+
+    // scratch
+    std::vector<uint8_t>         staging;
+    std::vector<uint64_t>        ids;
+    std::vector<const uint8_t *> ptrs;
+    std::vector<uint32_t>        entries;
+    std::vector<ggml_fp16_t>     row;
+    std::unordered_map<int32_t, int32_t> seen; // first cell of a block to its place in the read's output
+
+    ~llama_kv_pager() {
+        if (cache) {
+            const auto & st = cache->stats();
+            // runs at exit, after the logger may be gone
+            fprintf(stderr, "llama_kv_pager: blocks read = %" PRIu64 ", hits = %" PRIu64 ", misses = %" PRIu64 ", evictions = %" PRIu64
+                    ", written = %" PRIu64 ", rows verified = %" PRIu64 "\n",
+                    n_get, st.hits, st.misses, st.evictions, st.writes, n_verified);
+        }
+    }
+
+    uint64_t block_id(int32_t first_cell, uint32_t il) const {
+        return (uint64_t) first_cell*geo.n_layer + il;
+    }
+};
+
+static std::unique_ptr<llama_kv_pager> pager_create(const llama_kv_pager_geometry & geo) {
+    const char * mode = std::getenv("LLAMA_KV_PAGER");
+    if (mode == nullptr || *mode == '\0') {
+        return nullptr;
+    }
+
+    auto pager = std::make_unique<llama_kv_pager>();
+    pager->geo         = geo;
+    pager->row_bytes   = geo.row_elems*sizeof(ggml_fp16_t);
+    pager->block_bytes = GGML_PAD(2*geo.block_cells*pager->row_bytes, (uint32_t) kvcache::kPageBytes);
+
+    const char * verify = std::getenv("LLAMA_KV_PAGER_VERIFY");
+    pager->verify = verify != nullptr && std::atoi(verify) != 0;
+
+    const std::string m = mode;
+    if (m == "mem") {
+        pager->store = std::make_unique<kvcache::MemoryStore>(pager->block_bytes);
+    } else if (m.rfind("file:", 0) == 0) {
+        const char * direct = std::getenv("LLAMA_KV_PAGER_DIRECT");
+        const char * threads = std::getenv("LLAMA_KV_PAGER_THREADS");
+        auto file = std::make_unique<kvcache::FileStore>(pager->block_bytes,
+                threads != nullptr ? std::max(1, std::atoi(threads)) : 16);
+        const int rc = file->open(m.c_str() + 5, direct != nullptr && std::atoi(direct) != 0);
+        if (rc != 0) {
+            LLAMA_LOG_ERROR("%s: cannot open '%s': %s\n", __func__, m.c_str() + 5, std::strerror(-rc));
+            return nullptr;
+        }
+        pager->store = std::move(file);
+    } else {
+        LLAMA_LOG_ERROR("%s: LLAMA_KV_PAGER must be 'mem' or 'file:<path>', got '%s'\n", __func__, mode);
+        return nullptr;
+    }
+
+    const char * slots_env = std::getenv("LLAMA_KV_PAGER_SLOTS");
+    const uint32_t slots = slots_env != nullptr ? (uint32_t) std::strtoul(slots_env, nullptr, 10) : 16384;
+
+    pager->cache = std::make_unique<kvcache::BlockCache>(*pager->store, slots, pager->block_bytes);
+    if (!pager->cache->valid()) {
+        LLAMA_LOG_ERROR("%s: cannot allocate %u blocks of %u bytes\n", __func__, slots, pager->block_bytes);
+        return nullptr;
+    }
+
+    pager->layers.resize(geo.n_layer);
+    for (uint32_t il = 0; il < geo.n_layer; ++il) {
+        pager->layers[il].pager = pager.get();
+        pager->layers[il].il    = il;
+    }
+
+    LLAMA_LOG_INFO("%s: store = %s, cache = %u blocks of %u bytes (%.1f MiB), %u cells per block%s\n", __func__, mode,
+            slots, pager->block_bytes, slots*(double) pager->block_bytes/1024.0/1024.0, geo.block_cells,
+            pager->verify ? ", verifying" : "");
+
+    return pager;
+}
+
+bool llama_kv_pager_enabled() {
+    const char * mode = std::getenv("LLAMA_KV_PAGER");
+    return mode != nullptr && *mode != '\0';
+}
+
+uint32_t llama_kv_pager_window(uint32_t n_min) {
+    const char * window = std::getenv("LLAMA_KV_PAGER_WINDOW");
+    if (!llama_kv_pager_enabled() || window == nullptr) {
+        return 0;
+    }
+    const uint32_t n = (uint32_t) std::strtoul(window, nullptr, 10);
+    return n == 0 ? 0 : std::max(n, n_min);
+}
+
+llama_kv_pager * llama_kv_pager_get(const llama_kv_pager_geometry & geo) {
+    static bool created = false;
+    static std::unique_ptr<llama_kv_pager> pager;
+
+    if (!created) {
+        created = true;
+        pager   = pager_create(geo);
+    }
+
+    if (pager == nullptr || pager->geo.block_cells != geo.block_cells || pager->geo.row_elems != geo.row_elems ||
+            pager->geo.n_layer != geo.n_layer) {
+        return nullptr;
+    }
+
+    return pager.get();
+}
+
+bool llama_kv_pager_verify(const llama_kv_pager * pager) {
+    return pager->verify;
+}
+
+// src: k_rows, v_rows, cells
+static void pager_op_put(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+
+    const auto * layer = (const llama_kv_pager::layer *) userdata;
+    auto & p = *layer->pager;
+
+    const float *   k_rows = (const float *)   dst->src[0]->data;
+    const float *   v_rows = (const float *)   dst->src[1]->data;
+    const int32_t * cells  = (const int32_t *) dst->src[2]->data;
+
+    const uint32_t bc = p.geo.block_cells;
+    const uint32_t re = p.geo.row_elems;
+    const uint32_t n  = (uint32_t) (ggml_nelements(dst->src[2])/bc);
+
+    // at most a cache's worth of blocks per call
+    const uint32_t n_chunk = std::min(n, p.cache->slots());
+    p.staging.resize((size_t) n_chunk*p.block_bytes);
+
+    uint32_t i = 0;
+    while (i < n) {
+        p.ids.clear();
+        p.ptrs.clear();
+        for (; i < n && p.ids.size() < n_chunk; ++i) {
+            const int32_t * c = cells + (size_t) i*bc;
+            if (bc > 1 && c[0] == c[1]) {
+                continue; // padding
+            }
+            uint8_t * block = p.staging.data() + p.ids.size()*p.block_bytes;
+            std::memset(block, 0, p.block_bytes);
+            for (uint32_t k = 0; k < bc; ++k) {
+                const size_t r = (size_t) i*bc + k;
+                ggml_fp32_to_fp16_row(k_rows + r*re, (ggml_fp16_t *) (block + (size_t)       k *p.row_bytes), re);
+                ggml_fp32_to_fp16_row(v_rows + r*re, (ggml_fp16_t *) (block + (size_t) (bc + k)*p.row_bytes), re);
+            }
+            p.ids.push_back(p.block_id(c[0], layer->il));
+            p.ptrs.push_back(block);
+        }
+        if (p.ids.empty()) {
+            continue;
+        }
+        const int rc = p.cache->put(p.ids.data(), p.ptrs.data(), (uint32_t) p.ids.size());
+        if (rc != 0) {
+            GGML_ABORT("llama_kv_pager: cannot store %zu blocks of layer %u: %s", p.ids.size(), layer->il, std::strerror(-rc));
+        }
+    }
+
+    *(float *) dst->data = 0.0f;
+}
+
+// src: cells, live, after, tail_k, tail_v, [verify_k, verify_v]
+static void pager_op_get(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+
+    auto * layer = (llama_kv_pager::layer *) userdata;
+    auto & p = *layer->pager;
+
+    const int32_t * cells  = (const int32_t *) dst->src[0]->data;
+    const float *   live   = (const float *)   dst->src[1]->data;
+    const float *   tail_k = (const float *)   dst->src[3]->data;
+    const float *   tail_v = (const float *)   dst->src[4]->data;
+    const float *   vk     = dst->src[5] != nullptr ? (const float *) dst->src[5]->data : nullptr;
+    const float *   vv     = dst->src[6] != nullptr ? (const float *) dst->src[6]->data : nullptr;
+
+    const uint32_t bc      = p.geo.block_cells;
+    const uint32_t re      = p.geo.row_elems;
+    const size_t   n_picks = (size_t) ggml_nelements(dst->src[0])/bc;
+    const size_t   n_tail  = (size_t) dst->src[3]->ne[1];
+    const size_t   n_rows  = (size_t) dst->ne[1];
+    const size_t   n_max   = (n_rows - n_tail)/bc;
+
+    uint8_t * k_out = (uint8_t *) dst->data;
+    uint8_t * v_out = k_out + n_rows*p.row_bytes;
+
+    // the blocks picked by any token, each once, in the order of their first pick
+    p.seen.clear();
+    p.ids.clear();
+    p.entries.clear();
+    layer->pick_block.resize(n_picks);
+    for (size_t e = 0; e < n_picks; ++e) {
+        if (live[e*bc] == 0.0f) {
+            layer->pick_block[e] = -1;
+            continue;
+        }
+        const int32_t first = cells[e*bc];
+        const auto found = p.seen.emplace(first, (int32_t) p.ids.size());
+        if (found.second) {
+            p.ids.push_back(p.block_id(first, layer->il));
+            p.entries.push_back((uint32_t) e);
+        }
+        layer->pick_block[e] = found.first->second;
+    }
+    const size_t n_blocks = p.ids.size();
+    GGML_ASSERT(n_blocks <= n_max);
+    layer->n_blocks = (uint32_t) n_blocks;
+
+    // padding reads row 0 under a -inf mask, so it has to hold finite values
+    if (n_blocks == 0 && n_rows > 0) {
+        std::memset(k_out, 0, p.row_bytes);
+        std::memset(v_out, 0, p.row_bytes);
+    }
+
+    // at most a cache's worth of blocks per call
+    const size_t n_chunk = std::min<size_t>(n_blocks, p.cache->slots());
+    p.ptrs.resize(n_chunk);
+    for (size_t i = 0; i < n_blocks; i += n_chunk) {
+        const size_t n = std::min(n_chunk, n_blocks - i);
+        const int rc = p.cache->acquire(p.ids.data() + i, (uint32_t) n, p.ptrs.data());
+        if (rc != 0) {
+            GGML_ABORT("llama_kv_pager: cannot read %zu blocks of layer %u: %s", n, layer->il, std::strerror(-rc));
+        }
+        for (size_t j = 0; j < n; ++j) {
+            const size_t r = (i + j)*bc;
+            std::memcpy(k_out + r*p.row_bytes, p.ptrs[j],                             (size_t) bc*p.row_bytes);
+            std::memcpy(v_out + r*p.row_bytes, p.ptrs[j] + (size_t) bc*p.row_bytes, (size_t) bc*p.row_bytes);
+        }
+    }
+    p.n_get += n_blocks;
+
+    // the rows that are not in a block yet follow the last possible block
+    for (size_t r = 0; r < n_tail; ++r) {
+        ggml_fp32_to_fp16_row(tail_k + r*re, (ggml_fp16_t *) (k_out + (n_max*bc + r)*p.row_bytes), re);
+        ggml_fp32_to_fp16_row(tail_v + r*re, (ggml_fp16_t *) (v_out + (n_max*bc + r)*p.row_bytes), re);
+    }
+
+    if (vk == nullptr || vv == nullptr) {
+        return;
+    }
+    p.row.resize(re);
+    for (size_t i = 0; i < n_blocks; ++i) {
+        for (uint32_t k = 0; k < bc; ++k) {
+            const size_t src = (size_t) p.entries[i]*bc + k;
+            const size_t r   = i*bc + k;
+            ggml_fp32_to_fp16_row(vk + src*re, p.row.data(), re);
+            const bool k_ok = std::memcmp(p.row.data(), k_out + r*p.row_bytes, p.row_bytes) == 0;
+            ggml_fp32_to_fp16_row(vv + src*re, p.row.data(), re);
+            const bool v_ok = std::memcmp(p.row.data(), v_out + r*p.row_bytes, p.row_bytes) == 0;
+            if (!k_ok || !v_ok) {
+                GGML_ABORT("llama_kv_pager: layer %u cell %d differs from the K/V cache (%s)", layer->il, cells[src],
+                        k_ok ? "V" : v_ok ? "K" : "K and V");
+            }
+            ++p.n_verified;
+        }
+    }
+}
+
+// src: kv, live
+static void pager_op_rows(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+
+    const auto * layer = (const llama_kv_pager::layer *) userdata;
+    const auto & p = *layer->pager;
+
+    const ggml_tensor * kv   = dst->src[0];
+    const float *       live = (const float *) dst->src[1]->data;
+    int32_t *           rows = (int32_t *) dst->data;
+
+    const int64_t bc       = p.geo.block_cells;
+    const int64_t n_all    = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    const int64_t n_picks  = (int64_t) layer->pick_block.size()/n_tokens; // per token
+    const int64_t n_tail   = kv->src[3]->ne[1]/n_tokens;
+    const int64_t tail_0   = kv->ne[1] - kv->src[3]->ne[1];
+
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        int32_t *     out = rows + t*n_all;
+        const float * on  = live + t*n_all;
+        int64_t i = 0;
+        for (int64_t e = 0; e < n_picks; ++e) {
+            const int32_t b = layer->pick_block[t*n_picks + e];
+            for (int64_t k = 0; k < bc; ++k, ++i) {
+                out[i] = b < 0 ? -1 : (int32_t) (b*bc + k);
+            }
+        }
+        for (int64_t j = 0; j < n_tail; ++j, ++i) {
+            out[i] = on[i] == 0.0f ? -1 : (int32_t) (tail_0 + t*n_tail + j);
+        }
+        for (; i < n_all; ++i) {
+            out[i] = -1;
+        }
+    }
+}
+
+ggml_tensor * llama_kv_pager_build_put(
+        ggml_context   * ctx,
+        llama_kv_pager * pager,
+        ggml_tensor    * k_rows,
+        ggml_tensor    * v_rows,
+        ggml_tensor    * cells,
+        int              il) {
+    GGML_ASSERT(k_rows->type == GGML_TYPE_F32 && v_rows->type == GGML_TYPE_F32 && cells->type == GGML_TYPE_I32);
+    GGML_ASSERT(k_rows->ne[0] == pager->geo.row_elems && v_rows->ne[0] == pager->geo.row_elems);
+    GGML_ASSERT(k_rows->ne[1] == ggml_nelements(cells) && v_rows->ne[1] == ggml_nelements(cells));
+    GGML_ASSERT(ggml_nelements(cells) % pager->geo.block_cells == 0);
+
+    ggml_tensor * args[] = { k_rows, v_rows, cells };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1, args, 3, pager_op_put, 1, &pager->layers[il]);
+}
+
+ggml_tensor * llama_kv_pager_build_get(
+        ggml_context   * ctx,
+        llama_kv_pager * pager,
+        ggml_tensor    * cells,
+        ggml_tensor    * live,
+        ggml_tensor    * after,
+        ggml_tensor    * tail_k,
+        ggml_tensor    * tail_v,
+        int64_t          n_blocks_max,
+        ggml_tensor    * verify_k,
+        ggml_tensor    * verify_v,
+        int              il) {
+    const int64_t n_cells = ggml_nelements(cells);
+    GGML_ASSERT(cells->type == GGML_TYPE_I32 && live->type == GGML_TYPE_F32 && ggml_nelements(live) == n_cells);
+    GGML_ASSERT(n_cells % pager->geo.block_cells == 0);
+    GGML_ASSERT(tail_k->type == GGML_TYPE_F32 && tail_v->type == GGML_TYPE_F32);
+    GGML_ASSERT(tail_k->ne[0] == pager->geo.row_elems && tail_v->ne[0] == pager->geo.row_elems && tail_k->ne[1] == tail_v->ne[1]);
+
+    ggml_tensor * args[] = { cells, live, after, tail_k, tail_v, verify_k, verify_v };
+    const int n_args = verify_k != nullptr && verify_v != nullptr ? 7 : 5;
+    if (n_args == 7) {
+        GGML_ASSERT(verify_k->type == GGML_TYPE_F32 && verify_v->type == GGML_TYPE_F32);
+        GGML_ASSERT(verify_k->ne[0] == pager->geo.row_elems && verify_k->ne[1] == n_cells);
+        GGML_ASSERT(verify_v->ne[0] == pager->geo.row_elems && verify_v->ne[1] == n_cells);
+    }
+    const int64_t n_rows = n_blocks_max*pager->geo.block_cells + tail_k->ne[1];
+    return ggml_custom_4d(ctx, GGML_TYPE_F16, pager->geo.row_elems, n_rows, 2, 1, args, n_args, pager_op_get, 1, &pager->layers[il]);
+}
+
+ggml_tensor * llama_kv_pager_build_rows(
+        ggml_context   * ctx,
+        llama_kv_pager * pager,
+        ggml_tensor    * kv,
+        ggml_tensor    * live,
+        int              il) {
+    GGML_ASSERT(live->type == GGML_TYPE_F32);
+    const int64_t n_tokens = kv->src[0]->ne[1];
+    GGML_ASSERT(live->ne[1] == n_tokens && kv->src[3]->ne[1] % n_tokens == 0);
+    GGML_ASSERT(live->ne[0] >= kv->src[0]->ne[0] + kv->src[3]->ne[1]/n_tokens);
+
+    ggml_tensor * args[] = { kv, live };
+    return ggml_custom_4d(ctx, GGML_TYPE_I32, live->ne[0], n_tokens, 1, 1, args, 2, pager_op_rows, 1, &pager->layers[il]);
+}
+
+#else // LLAMA_KV_PAGER
+
+bool llama_kv_pager_enabled() {
+    return false;
+}
+
+uint32_t llama_kv_pager_window(uint32_t) {
+    return 0;
+}
+
+llama_kv_pager * llama_kv_pager_get(const llama_kv_pager_geometry &) {
+    return nullptr;
+}
+
+bool llama_kv_pager_verify(const llama_kv_pager *) {
+    return false;
+}
+
+ggml_tensor * llama_kv_pager_build_put(ggml_context *, llama_kv_pager *, ggml_tensor *, ggml_tensor *, ggml_tensor *, int) {
+    return nullptr;
+}
+
+ggml_tensor * llama_kv_pager_build_get(ggml_context *, llama_kv_pager *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
+        int64_t, ggml_tensor *, ggml_tensor *, int) {
+    return nullptr;
+}
+
+ggml_tensor * llama_kv_pager_build_rows(ggml_context *, llama_kv_pager *, ggml_tensor *, ggml_tensor *, int) {
+    return nullptr;
+}
+
+#endif // LLAMA_KV_PAGER

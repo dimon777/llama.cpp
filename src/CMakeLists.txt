@@ -27,6 +27,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-dsa-iswa.cpp
     llama-kv-cache-msa.cpp
     llama-kv-cache-dsv4.cpp
+    llama-kv-pager.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
     llama-memory-hybrid.cpp
@@ -67,6 +68,13 @@ configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @O
 
 target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(llama PUBLIC ../include)
+
+# page sparse attention K/V blocks through an MFlashKV block cache, see llama-kv-pager.h
+set(LLAMA_MFLASHKV_DIR "" CACHE PATH "llama: path to an MFlashKV checkout, enables the K/V pager")
+if (LLAMA_MFLASHKV_DIR)
+    target_include_directories(llama PRIVATE ${LLAMA_MFLASHKV_DIR}/include)
+    target_compile_definitions(llama PRIVATE LLAMA_KV_PAGER)
+endif()
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)

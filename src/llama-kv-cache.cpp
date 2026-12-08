@@ -80,7 +80,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                 uint32_t   n_ring_) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -98,6 +99,15 @@ llama_kv_cache::llama_kv_cache(
             kv_size = size_other;
         }
     }
+
+    if (n_ring_ > 0 && n_ring_ < kv_size) {
+        if (other || n_stream != 1 || v_trans) {
+            throw std::runtime_error("a ring KV cache needs one stream, flash attention and its own cells");
+        }
+        n_ring = n_ring_;
+    }
+    // rows of the K/V tensors
+    const uint32_t n_rows = n_ring > 0 ? n_ring : kv_size;
 
     const uint32_t n_layer = hparams.n_layer_all;
 
@@ -230,8 +240,8 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, n_rows, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, n_rows, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -240,8 +250,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, n_rows, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, n_rows, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -426,6 +436,7 @@ void llama_kv_cache::clear(bool data) {
         v_cells[s].reset();
         v_heads[s] = 0;
     }
+    ring_end = 0;
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
@@ -449,6 +460,20 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
+    }
+
+    // what follows a partial removal reads the rows of the cells just before it, and those may be gone:
+    // the removal can reach back over half of the ring, or take the sequence from its start
+    if (n_ring > 0 && p0 > 0) {
+        const auto & cells = v_cells[0];
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i) && cells.pos_in(i, p0, p1) && (seq_id < 0 || cells.seq_has(i, seq_id))) {
+                if (ring_end - i > n_ring/2) {
+                    return false;
+                }
+                break;
+            }
+        }
     }
 
     if (seq_id >= 0) {
@@ -486,6 +511,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 head = new_head;
             }
         }
+    }
+
+    if (n_ring > 0 && v_cells[0].get_used() == 0) {
+        ring_end = 0;
     }
 
     return true;
@@ -795,6 +824,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
+    const uint32_t ring_end_old = ring_end;
 
     bool success = true;
 
@@ -827,6 +857,8 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     }
 
     GGML_ASSERT(!states.empty() || !success);
+
+    ring_end = ring_end_old;
 
     // iterate backwards and restore the cells to their original state
     for (auto it = states.rbegin(); it != states.rend(); ++it) {
@@ -1170,6 +1202,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             const auto idx = sinfo.idxs[s][ii];
 
+            if (n_ring > 0) {
+                ring_end = std::max(ring_end, (uint32_t) idx + 1);
+            }
+
             if (!cells.is_empty(idx)) {
                 // the cell can be shared by several sequences (see find_slot)
                 const auto &    seq_set = cells.seq_get_all(idx);
@@ -1249,7 +1285,19 @@ bool llama_kv_cache::get_can_shift() const {
     if (hparams.n_pos_per_embd() > 1) {
         return false;
     }
+    // the rows of the shifted cells are gone
+    if (n_ring > 0) {
+        return false;
+    }
     return true;
+}
+
+uint32_t llama_kv_cache::get_n_ring() const {
+    return n_ring;
+}
+
+uint32_t llama_kv_cache::get_ring_first() const {
+    return ring_end > n_ring ? ring_end - n_ring : 0;
 }
 
 uint32_t llama_kv_cache::get_size() const {
@@ -1427,7 +1475,12 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
+    // a ring cache gives all of its rows, they are not in cell order
+    if (n_ring > 0) {
+        n_kv = n_ring;
+    }
+
+    const uint64_t kv_size      = k->ne[1];
     const uint64_t n_embd_k_gqa = k->ne[0];
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
@@ -1447,7 +1500,11 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * v = layers[ikv].v;
 
-    const uint64_t kv_size      = get_size();
+    if (n_ring > 0) {
+        n_kv = n_ring;
+    }
+
+    const uint64_t kv_size      = n_ring > 0 ? n_ring : get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
 
     // [TAG_V_CACHE_VARIABLE]
@@ -1640,7 +1697,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
         const int64_t offs = sinfo.strm[s]*get_size();
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            data[s*sinfo.size() + i] = offs + (n_ring > 0 ? sinfo.idxs[s][i] % n_ring : sinfo.idxs[s][i]);
         }
     }
 }
@@ -1657,7 +1714,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
             const int64_t offs = sinfo.strm[s]*get_size();
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+                data[s*sinfo.size() + i] = offs + (n_ring > 0 ? sinfo.idxs[s][i] % n_ring : sinfo.idxs[s][i]);
             }
         }
     } else {
@@ -2374,6 +2431,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    if (n_ring > 0) {
+        throw std::runtime_error("a ring KV cache holds only its newest rows, its state cannot be saved or restored");
+    }
+
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2453,6 +2514,10 @@ const slot_info_vec_t *   sinfos_in) {
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
+    }
+
+    if (n_ring > 0) {
+        throw std::runtime_error("a ring KV cache holds only its newest rows, its state cannot be saved or restored");
     }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
@@ -3185,6 +3250,14 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+uint32_t llama_kv_cache_context::get_n_ring() const {
+    return kv->get_n_ring();
+}
+
+uint32_t llama_kv_cache_context::get_ring_first() const {
+    return kv->get_ring_first();
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
