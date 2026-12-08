@@ -76,10 +76,14 @@ ggml_tensor * llama_kv_pager_build_get(
 
 // the rows of kv, the result of llama_kv_pager_build_get, that each token attends to, for ggml_flash_attn_ext_rows
 // live: F32 [n_all, n_tokens], per token its picks' cells, then its n_tail tail rows, then padding
+// tail_idx: optional I32 [n_tail, n_tokens], for tokens that share tail rows: which of the tail rows given to
+// llama_kv_pager_build_get each of a token's tail entries is, negative for none. without it every token has
+// its own n_tail tail rows, in token order
 // returns I32 [n_all, n_tokens], -1 where live is zero
 ggml_tensor * llama_kv_pager_build_rows(
         ggml_context   * ctx,
         llama_kv_pager * pager,
         ggml_tensor    * kv,
         ggml_tensor    * live,
-        int              il);
+        int              il,
+        ggml_tensor    * tail_idx = nullptr);

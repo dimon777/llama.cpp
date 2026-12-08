@@ -347,7 +347,7 @@ static void pager_op_get(ggml_tensor * dst, int ith, int nth, void * userdata) {
     }
 }
 
-// src: kv, live
+// src: kv, live, [tail_idx]
 static void pager_op_rows(ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_UNUSED(nth);
     if (ith != 0) {
@@ -365,7 +365,8 @@ static void pager_op_rows(ggml_tensor * dst, int ith, int nth, void * userdata) 
     const int64_t n_all    = dst->ne[0];
     const int64_t n_tokens = dst->ne[1];
     const int64_t n_picks  = (int64_t) layer->pick_block.size()/n_tokens; // per token
-    const int64_t n_tail   = kv->src[3]->ne[1]/n_tokens;
+    const int32_t * tail_idx = dst->src[2] != nullptr ? (const int32_t *) dst->src[2]->data : nullptr;
+    const int64_t n_tail   = tail_idx != nullptr ? dst->src[2]->ne[0] : kv->src[3]->ne[1]/n_tokens;
     const int64_t tail_0   = kv->ne[1] - kv->src[3]->ne[1];
 
     for (int64_t t = 0; t < n_tokens; ++t) {
@@ -379,7 +380,8 @@ static void pager_op_rows(ggml_tensor * dst, int ith, int nth, void * userdata) 
             }
         }
         for (int64_t j = 0; j < n_tail; ++j, ++i) {
-            out[i] = on[i] == 0.0f ? -1 : (int32_t) (tail_0 + t*n_tail + j);
+            const int64_t r = tail_idx != nullptr ? tail_idx[t*n_tail + j] : t*n_tail + j;
+            out[i] = on[i] == 0.0f || r < 0 ? -1 : (int32_t) (tail_0 + r);
         }
         for (; i < n_all; ++i) {
             out[i] = -1;
@@ -437,14 +439,21 @@ ggml_tensor * llama_kv_pager_build_rows(
         llama_kv_pager * pager,
         ggml_tensor    * kv,
         ggml_tensor    * live,
-        int              il) {
+        int              il,
+        ggml_tensor    * tail_idx) {
     GGML_ASSERT(live->type == GGML_TYPE_F32);
     const int64_t n_tokens = kv->src[0]->ne[1];
-    GGML_ASSERT(live->ne[1] == n_tokens && kv->src[3]->ne[1] % n_tokens == 0);
-    GGML_ASSERT(live->ne[0] >= kv->src[0]->ne[0] + kv->src[3]->ne[1]/n_tokens);
+    GGML_ASSERT(live->ne[1] == n_tokens);
+    if (tail_idx != nullptr) {
+        GGML_ASSERT(tail_idx->type == GGML_TYPE_I32 && tail_idx->ne[1] == n_tokens);
+    } else {
+        GGML_ASSERT(kv->src[3]->ne[1] % n_tokens == 0);
+    }
+    const int64_t n_tail = tail_idx != nullptr ? tail_idx->ne[0] : kv->src[3]->ne[1]/n_tokens;
+    GGML_ASSERT(live->ne[0] >= kv->src[0]->ne[0] + n_tail);
 
-    ggml_tensor * args[] = { kv, live };
-    return ggml_custom_4d(ctx, GGML_TYPE_I32, live->ne[0], n_tokens, 1, 1, args, 2, pager_op_rows, 1, &pager->layers[il]);
+    ggml_tensor * args[] = { kv, live, tail_idx };
+    return ggml_custom_4d(ctx, GGML_TYPE_I32, live->ne[0], n_tokens, 1, 1, args, tail_idx != nullptr ? 3 : 2, pager_op_rows, 1, &pager->layers[il]);
 }
 
 #else // LLAMA_KV_PAGER
@@ -474,7 +483,7 @@ ggml_tensor * llama_kv_pager_build_get(ggml_context *, llama_kv_pager *, ggml_te
     return nullptr;
 }
 
-ggml_tensor * llama_kv_pager_build_rows(ggml_context *, llama_kv_pager *, ggml_tensor *, ggml_tensor *, int) {
+ggml_tensor * llama_kv_pager_build_rows(ggml_context *, llama_kv_pager *, ggml_tensor *, ggml_tensor *, int, ggml_tensor *) {
     return nullptr;
 }
 
