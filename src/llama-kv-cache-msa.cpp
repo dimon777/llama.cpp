@@ -24,7 +24,8 @@ llama_kv_cache_msa::llama_kv_cache_msa(
            llama_swa_type   swa_type,
     const layer_filter_cb & filter,
     const layer_filter_cb & filter_idx,
-    const  layer_reuse_cb & reuse) :
+    const  layer_reuse_cb & reuse,
+                 uint32_t   n_ring) :
     hparams_idx(model.hparams),
     n_stream(unified ? 1 : n_seq_max), n_seq_max(n_seq_max),
     n_swa(n_swa), swa_type(swa_type) {
@@ -34,7 +35,7 @@ llama_kv_cache_msa::llama_kv_cache_msa(
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, model.hparams, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
-            n_swa, swa_type, nullptr, filter, reuse, nullptr);
+            n_swa, swa_type, nullptr, filter, reuse, nullptr, "", false, n_ring, filter_idx);
 
     // the MSA indexer uses a single key head per layer
     std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
@@ -67,6 +68,10 @@ bool llama_kv_cache_msa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
     bool res = true;
 
     res = res & kv_base->seq_rm(seq_id, p0, p1);
+    if (!res && kv_base->get_n_ring() > 0) {
+        // a ring cache refuses before it removes anything, keep the indexer cache in step
+        return false;
+    }
     res = res & kv_idx ->seq_rm(seq_id, p0, p1);
     page_forget(p0);
 

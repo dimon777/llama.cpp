@@ -81,7 +81,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer,
-                 uint32_t   n_ring_) :
+                 uint32_t   n_ring_,
+    const layer_filter_cb & ring_filter) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -106,8 +107,6 @@ llama_kv_cache::llama_kv_cache(
         }
         n_ring = n_ring_;
     }
-    // rows of the K/V tensors
-    const uint32_t n_rows = n_ring > 0 ? n_ring : kv_size;
 
     const uint32_t n_layer = hparams.n_layer_all;
 
@@ -240,6 +239,11 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
+        // rows of the K/V tensors
+        const bool     ring   = n_ring > 0 && (!ring_filter || ring_filter(il));
+        const uint32_t n_rows = ring ? n_ring : kv_size;
+        ring_all = ring_all && ring;
+
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, n_rows, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, n_rows, n_stream) : nullptr;
 
@@ -257,6 +261,7 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.back().ring = ring;
     }
 
     if (reuse) {
@@ -1475,8 +1480,8 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    // a ring cache gives all of its rows, they are not in cell order
-    if (n_ring > 0) {
+    // a ring layer gives all of its rows, they are not in cell order
+    if (layers[ikv].ring) {
         n_kv = n_ring;
     }
 
@@ -1500,11 +1505,11 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * v = layers[ikv].v;
 
-    if (n_ring > 0) {
+    if (layers[ikv].ring) {
         n_kv = n_ring;
     }
 
-    const uint64_t kv_size      = n_ring > 0 ? n_ring : get_size();
+    const uint64_t kv_size      = layers[ikv].ring ? n_ring : get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
 
     // [TAG_V_CACHE_VARIABLE]
@@ -1697,7 +1702,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
         const int64_t offs = sinfo.strm[s]*get_size();
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + (n_ring > 0 ? sinfo.idxs[s][i] % n_ring : sinfo.idxs[s][i]);
+            data[s*sinfo.size() + i] = offs + (n_ring > 0 && ring_all ? sinfo.idxs[s][i] % n_ring : sinfo.idxs[s][i]);
         }
     }
 }
@@ -1714,7 +1719,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
             const int64_t offs = sinfo.strm[s]*get_size();
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                data[s*sinfo.size() + i] = offs + (n_ring > 0 ? sinfo.idxs[s][i] % n_ring : sinfo.idxs[s][i]);
+                data[s*sinfo.size() + i] = offs + (n_ring > 0 && ring_all ? sinfo.idxs[s][i] % n_ring : sinfo.idxs[s][i]);
             }
         }
     } else {

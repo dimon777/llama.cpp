@@ -27,7 +27,9 @@ public:
                llama_swa_type   swa_type,
         const layer_filter_cb & filter,
         const layer_filter_cb & filter_idx,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+        // the sparse layers keep the K/V rows of the newest n_ring cells only, see llama_kv_cache
+                     uint32_t   n_ring = 0);
 
     ~llama_kv_cache_msa() = default;
 

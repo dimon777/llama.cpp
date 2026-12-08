@@ -3099,6 +3099,22 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 llama_kv_cache::layer_filter_cb filter_idx =
                     [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };
 
+                // with a K/V pager the sparse layers read old rows from its store, so the cache can keep a window
+                // of the newest ones for them: a ubatch and the block that its first token may be in
+                uint32_t n_ring = llama_kv_pager_window(cparams.n_ubatch + hparams.indexer_block_size);
+                if (n_ring > 0 && !(cparams.flash_attn && cparams.n_seq_max == 1 && hparams.indexer_block_size > 1 &&
+                            params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16)) {
+                    LLAMA_LOG_WARN("%s: LLAMA_KV_PAGER_WINDOW ignored, it needs flash attention, an F16 cache and one sequence\n", __func__);
+                    n_ring = 0;
+                }
+                if (n_ring >= cparams.n_ctx_seq) {
+                    n_ring = 0;
+                }
+                if (n_ring > 0) {
+                    LLAMA_LOG_INFO("%s: the sparse layers' K/V cache keeps the newest %u of %u cells, older rows come from the K/V pager\n",
+                            __func__, n_ring, cparams.n_ctx_seq);
+                }
+
                 res = new llama_kv_cache_msa(
                         *this,
                         params.no_alloc,
@@ -3113,7 +3129,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         hparams.swa_type,
                         nullptr,
                         filter_idx,
-                        nullptr);
+                        nullptr,
+                        n_ring);
             } break;
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_DEEPSEEK32:

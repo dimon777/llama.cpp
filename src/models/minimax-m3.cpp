@@ -180,12 +180,33 @@ public:
 
     // which blocks the K/V pager stores with this ubatch and, for a paged ubatch, which ones its tokens read
     void set_input_page(const llama_ubatch * ubatch) {
-        for (ggml_tensor * t : { page_fresh_cells, page_fresh_rows, page_blk_live, page_tail_rows, page_tail_idx, page_tail_live }) {
+        for (ggml_tensor * t : { page_fresh_cells, page_fresh_rows, page_blk_live, page_tail_rows, page_tail_idx, page_tail_live, page_ring_idxs }) {
             GGML_ASSERT(t == nullptr || ggml_backend_buffer_is_host(t->buffer));
         }
         const int64_t n_ps = pos_slot_i->ne[0];
         const int64_t nblk = n_ps/blk;
         const std::vector<int32_t> map = mctx->get_pos_cells(ubatch, n_ps);
+
+        // with a window the cache holds the rows of its newest cells only, cell i in row i % n_ring
+        const int32_t n_ring     = (int32_t) mctx->get_base()->get_n_ring();
+        const int32_t ring_first = (int32_t) mctx->get_base()->get_ring_first();
+        auto in_cache = [&](int64_t b) {
+            return n_ring == 0 || map[b*blk] >= ring_first;
+        };
+        auto row = [&](int32_t cell) {
+            GGML_ASSERT(n_ring == 0 || cell >= ring_first);
+            return n_ring > 0 ? cell % n_ring : cell;
+        };
+        if (n_ring > 0) {
+            if (!page_ready(mctx, ubatch, blk, n_ps)) {
+                GGML_ABORT("LLAMA_KV_PAGER_WINDOW: the K/V pager lacks a block that this batch needs and the K/V cache no longer "
+                           "has its rows. With a window, tokens can only be removed from the end of the sequence");
+            }
+            int64_t * idxs = (int64_t *) page_ring_idxs->data;
+            for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+                idxs[i] = map[ubatch->pos[i]] % n_ring;
+            }
+        }
         std::vector<bool> & stored = mctx->page_stored();
         if ((int64_t) stored.size() < nblk) {
             stored.resize(nblk, false);
@@ -219,7 +240,7 @@ public:
         }
         // a restored session, or a sequence that was cut, leaves whole blocks that are not stored
         for (int64_t b = 0; b < nblk && (int64_t) put.size() < n_fresh; ++b) {
-            if (!stored[b] && full(b)) {
+            if (!stored[b] && full(b) && in_cache(b)) {
                 stored[b] = true;
                 put.push_back(b);
             }
@@ -236,7 +257,7 @@ public:
                 const int32_t cell = map[put[i]*blk + t];
                 cells[i*blk + t] = cell;
                 for (int h = 0; h < hkv; ++h) {
-                    rows[h*n_rows + i*blk + t] = cell*hkv + h;
+                    rows[h*n_rows + i*blk + t] = row(cell)*hkv + h;
                 }
             }
         }
@@ -265,7 +286,8 @@ public:
         for (int h = 0; h < hkv; ++h) {
             for (size_t j = 0; j < fresh.size(); ++j) {
                 for (int t = 0; t < blk; ++t) {
-                    tail_rows[h*n_pool + j*blk + t] = std::max(map[fresh[j]*blk + t], 0)*hkv + h;
+                    const int32_t cell = map[fresh[j]*blk + t];
+                    tail_rows[h*n_pool + j*blk + t] = (cell >= 0 ? row(cell) : 0)*hkv + h;
                 }
             }
         }
@@ -308,7 +330,7 @@ public:
         res &= pos_slot_i->ne[1] == ns;
 
         // a paged batch translates its picks to cells as decode does
-        const bool paged = page_fresh_cells && ns == 1 && page_ready(mctx_new, &params.ubatch, blk, n_ps);
+        const bool paged = page_fresh_cells && ns == 1 && (page_ring_idxs || page_ready(mctx_new, &params.ubatch, blk, n_ps));
 
         res &= (decode || paged) == (pos_slot_f != nullptr);
         res &= (decode || paged) == (cell_blk == nullptr);
@@ -347,6 +369,7 @@ public:
     ggml_tensor * page_tail_rows   = nullptr; // I32 [blk*n_own, hkv]   K/V cache rows of the blocks the ubatch writes to
     ggml_tensor * page_tail_idx    = nullptr; // I32 [blk, n_tokens]    the token's own block among those rows, -1 for none
     ggml_tensor * page_tail_live   = nullptr; // F32 [blk, n_tokens]    1 for its positions up to the token
+    ggml_tensor * page_ring_idxs   = nullptr; // I64 [n_tokens]         with a window, the K/V cache rows the ubatch writes
     int hkv = 0;
 
     const llama_kv_cache_msa_context * mctx;
@@ -497,7 +520,12 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                 }
             }
         }
-        msa_paged = pager && llm_graph_input_msa::page_ready(mctx_msa, &ubatch, blk, n_ps);
+        // with a window nothing but the pager can attend over the sparse layers
+        const uint32_t n_ring = mctx_msa->get_base()->get_n_ring();
+        if (n_ring > 0 && pager == nullptr) {
+            GGML_ABORT("LLAMA_KV_PAGER_WINDOW is set, but the K/V pager did not start: see the error above, or unset the window");
+        }
+        msa_paged = pager && (n_ring > 0 || llm_graph_input_msa::page_ready(mctx_msa, &ubatch, blk, n_ps));
 
         if (msa_decode || msa_paged) {
             inp->pos_slot_f = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ps, ns);
@@ -522,7 +550,10 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                 inp->page_tail_idx  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, blk, n_tokens);
                 inp->page_tail_live = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, blk, n_tokens);
             }
-            for (ggml_tensor * t : { inp->page_fresh_cells, inp->page_fresh_rows, inp->page_blk_live, inp->page_tail_rows, inp->page_tail_idx, inp->page_tail_live }) {
+            if (n_ring > 0) {
+                inp->page_ring_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+            }
+            for (ggml_tensor * t : { inp->page_fresh_cells, inp->page_fresh_rows, inp->page_blk_live, inp->page_tail_rows, inp->page_tail_idx, inp->page_tail_live, inp->page_ring_idxs }) {
                 if (t) {
                     ggml_set_input(t);
                     ggml_build_forward_expand(gf, t);
@@ -601,8 +632,10 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                 ggml_build_forward_expand(gf, Qcur);
                 ggml_build_forward_expand(gf, Kcur);
                 ggml_build_forward_expand(gf, Vcur);
-                ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
-                ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
+                // a windowed layer writes to the rows of its ring
+                ggml_tensor * ring_idxs = msa->page_ring_idxs;
+                ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, ring_idxs ? ring_idxs : inp_attn->get_k_idxs(), il));
+                ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, ring_idxs ? ring_idxs : inp_attn->get_v_idxs(), il));
                 ggml_tensor * k = mctx_cur->get_k(ctx0, il);
                 ggml_tensor * v = mctx_cur->get_v(ctx0, il);
                 GGML_ASSERT(!(v->nb[1] > v->nb[2]) && "MSA assumes v_trans=false (FA on)");
@@ -624,8 +657,8 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                 if (pager) {
                     page_il++;
                     GGML_ASSERT(HKV == page_hkv);
-                    k2 = ggml_view_2d(ctx0, k, D, HKV*n_kv, k->nb[1], 0);
-                    v2 = ggml_view_2d(ctx0, v, D, HKV*n_kv, v->nb[1], 0);
+                    k2 = ggml_view_2d(ctx0, k, D, HKV*k->ne[2], k->nb[1], 0);
+                    v2 = ggml_view_2d(ctx0, v, D, HKV*v->ne[2], v->nb[1], 0);
                     // every whole block that this ubatch wrote to goes to the store, after its rows reach the cache
                     const int64_t n_rows = blk*page_n_fresh;
                     for (int64_t h = 0; h < HKV; ++h) {
@@ -645,7 +678,8 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     const int64_t n_all  = GGML_PAD(n_pick + blk, 256); // flash attention takes whole strides of keys
                     const int64_t n_pad  = n_all - n_pick - blk;
                     const int64_t n_pool = msa->page_tail_rows->ne[0];
-                    const bool    verify = llama_kv_pager_verify(pager);
+                    // a windowed cache no longer has most of the rows to compare with
+                    const bool    verify = llama_kv_pager_verify(pager) && msa->page_ring_idxs == nullptr;
                     // a token's picks are distinct blocks, and no token picks more blocks than there are
                     const int64_t n_blocks_max = std::min<int64_t>((int64_t) K*T, nblk);
 
@@ -790,10 +824,6 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                                 msa->bias->nb[1], msa->bias->nb[1], st*n_tps*msa->bias->nb[1]);
                         ggml_tensor * q_s = ggml_view_3d(ctx0, Qcur, D, n_head, n_tps,
                                 Qcur->nb[1], Qcur->nb[2], st*n_tps*Qcur->nb[2]);
-                        ggml_tensor * k_s = ggml_view_4d(ctx0, k, D, HKV, n_kv, 1,
-                                k->nb[1], k->nb[2], k->nb[3], st*k->nb[3]);
-                        ggml_tensor * v_s = ggml_view_4d(ctx0, v, D, HKV, n_kv, 1,
-                                v->nb[1], v->nb[2], v->nb[3], st*v->nb[3]);
 
                         // block scores: the indexer keys are gathered through the pos -> cell map first
                         // scores are unscaled, only the top-k ordering matters
@@ -851,6 +881,10 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                         cb(mask4, "msa_mask4", il);
 
                         // cache views with groups on ne[3];
+                        ggml_tensor * k_s = ggml_view_4d(ctx0, k, D, HKV, n_kv, 1,
+                                k->nb[1], k->nb[2], k->nb[3], st*k->nb[3]);
+                        ggml_tensor * v_s = ggml_view_4d(ctx0, v, D, HKV, n_kv, 1,
+                                v->nb[1], v->nb[2], v->nb[3], st*v->nb[3]);
                         ggml_tensor * kfa = ggml_permute(ctx0, k_s, 0, 3, 1, 2);
                         ggml_tensor * vfa = ggml_permute(ctx0, v_s, 0, 3, 1, 2);
 

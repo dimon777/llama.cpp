@@ -119,7 +119,10 @@ public:
                        bool   is_indexer = false,
         // keep the K/V rows of the newest n_ring cells only, cell i in row i % n_ring. the cell bookkeeping
         // still covers kv_size cells: for graphs that read older rows elsewhere (see llama-kv-pager.h)
-                     uint32_t   n_ring = 0);
+                     uint32_t   n_ring = 0,
+        // the layers that keep only those rows, all of them without a filter. the others keep a row per cell,
+        // and the graph then gets cell indices to write with: a ring layer's row is its cell % n_ring
+        const layer_filter_cb & ring_filter = nullptr);
 
     ~llama_kv_cache() = default;
 
@@ -296,6 +299,8 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        bool ring = false; // keeps the rows of the newest n_ring cells only
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -309,6 +314,7 @@ private:
     const bool is_indexer = false;
 
     uint32_t n_ring   = 0;
+    bool     ring_all = true; // every layer is a ring layer
     uint32_t ring_end = 0; // one past the newest cell written
 
     // env: LLAMA_ATTN_ROT_DISABLE
