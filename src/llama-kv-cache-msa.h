@@ -68,6 +68,11 @@ public:
     llama_kv_cache * get_idx () const;
 
     uint32_t       get_n_seq_max() const { return n_seq_max; }
+
+    // the position blocks whose K/V rows a K/V pager holds, see llama-kv-pager.h. the model graph marks a block
+    // when it stores it, and every operation that can change a block's cells forgets it
+    std::vector<bool> & page_stored() const { return page_stored_blk; }
+    void page_forget(llama_pos p0 = 0);
     uint32_t       get_n_swa()    const { return n_swa; }
     llama_swa_type get_swa_type() const { return swa_type; }
 
@@ -83,6 +88,8 @@ private:
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_idx;
+
+    mutable std::vector<bool> page_stored_blk;
 };
 
 class llama_kv_cache_msa_context : public llama_memory_context_i {
@@ -135,6 +142,11 @@ public:
     // positions without a cell map to cell 0, consumers must mask them assumes one sequence per stream
     void set_input_pos_slot(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_pos_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    // the cell of each position below n_pos in the ubatch's first sequence, -1 without a cell
+    std::vector<int32_t> get_pos_cells(const llama_ubatch * ubatch, int64_t n_pos) const;
+
+    std::vector<bool> & page_stored() const;
 
 private:
     llama_kv_cache_msa * kv;

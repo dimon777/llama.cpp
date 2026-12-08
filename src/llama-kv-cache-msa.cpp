@@ -52,6 +52,15 @@ llama_kv_cache_msa::llama_kv_cache_msa(
 void llama_kv_cache_msa::clear(bool data) {
     kv_base->clear(data);
     kv_idx ->clear(data);
+    page_forget();
+}
+
+void llama_kv_cache_msa::page_forget(llama_pos p0) {
+    // a block that keeps all of its cells below p0 stays stored
+    const size_t n_keep = p0 <= 0 ? 0 : (size_t) p0/std::max<uint32_t>(1, hparams_idx.indexer_block_size);
+    if (page_stored_blk.size() > n_keep) {
+        page_stored_blk.resize(n_keep);
+    }
 }
 
 bool llama_kv_cache_msa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -59,6 +68,7 @@ bool llama_kv_cache_msa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
 
     res = res & kv_base->seq_rm(seq_id, p0, p1);
     res = res & kv_idx ->seq_rm(seq_id, p0, p1);
+    page_forget(p0);
 
     return res;
 }
@@ -66,21 +76,25 @@ bool llama_kv_cache_msa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
 void llama_kv_cache_msa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_idx ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    page_forget();
 }
 
 void llama_kv_cache_msa::seq_keep(llama_seq_id seq_id) {
     kv_base->seq_keep(seq_id);
     kv_idx ->seq_keep(seq_id);
+    page_forget();
 }
 
 void llama_kv_cache_msa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     kv_base->seq_add(seq_id, p0, p1, shift);
     kv_idx ->seq_add(seq_id, p0, p1, shift);
+    page_forget();
 }
 
 void llama_kv_cache_msa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     kv_base->seq_div(seq_id, p0, p1, d);
     kv_idx ->seq_div(seq_id, p0, p1, d);
+    page_forget();
 }
 
 llama_pos llama_kv_cache_msa::seq_pos_min(llama_seq_id seq_id) const {
@@ -165,6 +179,7 @@ void llama_kv_cache_msa::state_write(llama_io_write_i & io, llama_seq_id seq_id,
 void llama_kv_cache_msa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     kv_base->state_read(io, seq_id, flags);
     kv_idx ->state_read(io, seq_id, flags);
+    page_forget();
 }
 
 llama_kv_cache * llama_kv_cache_msa::get_base() const {
@@ -343,6 +358,32 @@ void llama_kv_cache_msa_context::set_input_pos_slot(ggml_tensor * dst, const lla
             }
         }
     }
+}
+
+std::vector<int32_t> llama_kv_cache_msa_context::get_pos_cells(const llama_ubatch * ubatch, int64_t n_pos) const {
+    const llama_seq_id seq_id = ubatch->seq_id[0][0];
+
+    const auto & cells = kv->get_base()->get_cells(seq_id);
+
+    std::vector<int32_t> map(n_pos, -1);
+
+    for (uint32_t j = 0; j < cells.size(); ++j) {
+        if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+            continue;
+        }
+
+        const llama_pos p0 = cells.pos_get(j);
+
+        if (p0 >= 0 && p0 < n_pos) {
+            map[p0] = (int32_t) j;
+        }
+    }
+
+    return map;
+}
+
+std::vector<bool> & llama_kv_cache_msa_context::page_stored() const {
+    return kv->page_stored();
 }
 
 void llama_kv_cache_msa_context::set_input_pos_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const {
