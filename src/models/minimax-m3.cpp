@@ -378,6 +378,60 @@ public:
     int local;
 };
 
+// LLAMA_KV_PAGER_VERIFY: the positions that a paged ubatch attends to must be the ones that the K/V cache path
+// would: the visible positions of the picked blocks
+// src: idx I32 [K, Hd, T], pos_mask F32 [n_ps, T], blk_live F32 [nblk, T], tail_live F32 [blk, T]
+static void msa_page_check_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    GGML_UNUSED(userdata);
+    if (ith != 0) {
+        return;
+    }
+    const ggml_tensor * idx_t = dst->src[0];
+    const int32_t * idx       = (const int32_t *) idx_t->data;
+    const float *   pos_mask  = (const float *) dst->src[1]->data;
+    const float *   blk_live  = (const float *) dst->src[2]->data;
+    const float *   tail_live = (const float *) dst->src[3]->data;
+
+    const int64_t K    = idx_t->ne[0];
+    const int64_t Hd   = idx_t->ne[1];
+    const int64_t T    = idx_t->ne[2];
+    const int64_t n_ps = dst->src[1]->ne[0];
+    const int64_t nblk = dst->src[2]->ne[0];
+    const int64_t blk  = dst->src[3]->ne[0];
+
+    for (int64_t i = 0; i < T; ++i) {
+        // the token's own block is the last one with a visible position
+        int64_t L = -1;
+        for (int64_t p = n_ps - 1; p >= 0 && L < 0; --p) {
+            if (pos_mask[i*n_ps + p] == 0.0f) {
+                L = p/blk;
+            }
+        }
+        for (int64_t h = 0; h < Hd; ++h) {
+            bool own = false;
+            for (int64_t k = 0; k < K; ++k) {
+                const int64_t b = idx[(i*Hd + h)*K + k];
+                GGML_ASSERT(b >= 0 && b < nblk);
+                own = own || b == L;
+                for (int64_t t = 0; t < blk; ++t) {
+                    const bool want = pos_mask[i*n_ps + b*blk + t] == 0.0f;
+                    const bool have = b == L ? tail_live[i*blk + t] != 0.0f : blk_live[i*nblk + b] != 0.0f;
+                    if (want != have) {
+                        GGML_ABORT("llama_kv_pager: token %d group %d position %d is %s through the pager", (int) i, (int) h,
+                                (int) (b*blk + t), have ? "visible only" : "not visible");
+                    }
+                }
+            }
+            // the own block is attended to whether it is picked or not
+            if (!own && L >= 0) {
+                GGML_ABORT("llama_kv_pager: token %d group %d did not pick its own block", (int) i, (int) h);
+            }
+        }
+    }
+    *(float *) dst->data = 0.0f;
+}
+
 // One FA call for all GQA groups (and at multi-stream decode, all streams) by mapping them onto the FA sequence dim (ne[3])
 ggml_tensor * llama_model_minimax_m3::graph::build_attn_msa_fa(
         ggml_tensor * q_cur,   // [D, HQ, T]
@@ -682,6 +736,11 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     const bool    verify = llama_kv_pager_verify(pager) && msa->page_ring_idxs == nullptr;
                     // a token's picks are distinct blocks, and no token picks more blocks than there are
                     const int64_t n_blocks_max = std::min<int64_t>((int64_t) K*T, nblk);
+
+                    if (llama_kv_pager_verify(pager)) {
+                        ggml_tensor * args[] = { idx, msa->pos_mask, msa->page_blk_live, msa->page_tail_live };
+                        ggml_build_forward_expand(gf, ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, args, 4, msa_page_check_op, 1, nullptr));
+                    }
 
                     // the cells of the picks' positions: [n_pick, Hd, T]
                     ggml_tensor * tj = ggml_scale(ctx0, ggml_cast(ctx0, idx, GGML_TYPE_F32), (float) blk);
