@@ -112,7 +112,7 @@ public:
         if (pos_slot_f) { mctx->set_input_pos_slot(pos_slot_f, ubatch); }
         if (cell_blk)   { mctx->set_input_cell_pos(cell_blk, ubatch, blk); }
         if (pos_mask)   { mctx->set_input_pos_mask(pos_mask, ubatch); }
-        if (page_fresh_cells) { set_input_page(ubatch); }
+        if (paging) { set_input_page(ubatch); }
 
         // local-force bias over position blocks
         if (bias && ubatch->pos) {
@@ -178,9 +178,42 @@ public:
         return true;
     }
 
+    // whether the graph of a ubatch has blocks to store: the ones the ubatch completes, and whole ones that an
+    // earlier graph could not store. most single tokens complete none, and their graphs then leave the store alone
+    static bool page_need_put(const llama_kv_cache_msa_context * mctx, const llama_ubatch * ubatch, int blk, int64_t n_ps) {
+        if (ubatch->n_tokens == 0 || ubatch->pos == nullptr) {
+            return true;
+        }
+        const int64_t nblk       = n_ps/blk;
+        const int32_t n_ring     = (int32_t) mctx->get_base()->get_n_ring();
+        const int32_t ring_first = (int32_t) mctx->get_base()->get_ring_first();
+        const std::vector<int32_t> map    = mctx->get_pos_cells(ubatch, n_ps);
+        const std::vector<bool> &  stored = mctx->page_stored();
+        std::vector<bool> own(nblk, false);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            if (ubatch->pos[i] >= 0 && ubatch->pos[i]/blk < nblk) {
+                own[ubatch->pos[i]/blk] = true;
+            }
+        }
+        for (int64_t b = 0; b < nblk; ++b) {
+            if (!own[b] && ((b < (int64_t) stored.size() && stored[b]) || (n_ring > 0 && map[b*blk] < ring_first))) {
+                continue;
+            }
+            bool full = true;
+            for (int t = 0; t < blk && full; ++t) {
+                full = map[b*blk + t] >= 0;
+            }
+            if (full) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // which blocks the K/V pager stores with this ubatch and, for a paged ubatch, which ones its tokens read
     void set_input_page(const llama_ubatch * ubatch) {
-        for (ggml_tensor * t : { page_fresh_cells, page_fresh_rows, page_blk_live, page_tail_rows, page_tail_idx, page_tail_live, page_ring_idxs }) {
+        GGML_ASSERT(page_fresh_cells || !page_need_put(mctx, ubatch, blk, pos_slot_i->ne[0]));
+        for (ggml_tensor * t : { page_fresh_cells, page_fresh_rows, page_blk_live, page_tail_rows, page_tail_idx, page_tail_live, page_ring_idxs, page_tail_devrow }) {
             GGML_ASSERT(t == nullptr || ggml_backend_buffer_is_host(t->buffer));
         }
         const int64_t n_ps = pos_slot_i->ne[0];
@@ -230,7 +263,7 @@ public:
             stored[b] = false;
             fresh.push_back(b);
         }
-        const int64_t n_fresh = page_fresh_cells->ne[0]/blk;
+        const int64_t n_fresh = page_fresh_cells ? page_fresh_cells->ne[0]/blk : 0;
         std::vector<int64_t> put;
         for (const int64_t b : fresh) {
             if ((int64_t) put.size() < n_fresh && !stored[b] && full(b)) {
@@ -247,11 +280,13 @@ public:
         }
 
         // padding repeats cell 0, which the pager skips
-        int32_t * cells = (int32_t *) page_fresh_cells->data;
-        int32_t * rows  = (int32_t *) page_fresh_rows->data;
+        int32_t * cells = page_fresh_cells ? (int32_t *) page_fresh_cells->data : nullptr;
+        int32_t * rows  = page_fresh_cells ? (int32_t *) page_fresh_rows->data  : nullptr;
         const int64_t n_rows = n_fresh*blk;
-        std::fill(cells, cells + n_rows, 0);
-        std::fill(rows,  rows  + n_rows*hkv, 0);
+        if (page_fresh_cells) {
+            std::fill(cells, cells + n_rows, 0);
+            std::fill(rows,  rows  + n_rows*hkv, 0);
+        }
         for (size_t i = 0; i < put.size(); ++i) {
             for (int t = 0; t < blk; ++t) {
                 const int32_t cell = map[put[i]*blk + t];
@@ -291,7 +326,8 @@ public:
                 }
             }
         }
-        int32_t * tail_idx  = (int32_t *) page_tail_idx->data;
+        int32_t * tail_idx  = page_tail_idx    ? (int32_t *) page_tail_idx->data  : nullptr;
+        float *   tail_dev  = page_tail_devrow ? (float *) page_tail_devrow->data : nullptr;
         float *   tail_live = (float *) page_tail_live->data;
         for (int64_t i = 0; i < n_tokens; ++i) {
             const int64_t pos = ubatch->pos[i];
@@ -300,7 +336,12 @@ public:
             for (int t = 0; t < blk; ++t) {
                 const int64_t p  = L*blk + t;
                 const bool    on = map[p] >= 0 && p <= pos;
-                tail_idx[i*blk + t]  = on ? (int32_t) (j*blk + t) : -1;
+                if (tail_idx) {
+                    tail_idx[i*blk + t] = on ? (int32_t) (j*blk + t) : -1;
+                }
+                for (int h = 0; h < hkv && tail_dev; ++h) {
+                    tail_dev[(i*hkv + h)*blk + t] = on ? (float) (page_dev_tail + h*n_pool + j*blk + t) : 0.0f;
+                }
                 tail_live[i*blk + t] = on ? 1.0f : 0.0f;
             }
         }
@@ -330,7 +371,7 @@ public:
         res &= pos_slot_i->ne[1] == ns;
 
         // a paged batch translates its picks to cells as decode does
-        const bool paged = page_fresh_cells && ns == 1 && (page_ring_idxs || page_ready(mctx_new, &params.ubatch, blk, n_ps));
+        const bool paged = paging && ns == 1 && (page_ring_idxs || page_ready(mctx_new, &params.ubatch, blk, n_ps));
 
         res &= (decode || paged) == (pos_slot_f != nullptr);
         res &= (decode || paged) == (cell_blk == nullptr);
@@ -345,8 +386,11 @@ public:
             res &= cell_blk->ne[1] == ns;
         }
 
-        if (page_fresh_cells) {
+        if (paging) {
             res &= (page_blk_live != nullptr) == paged;
+            res &= (page_fresh_cells != nullptr) == page_need_put(mctx_new, &params.ubatch, blk, n_ps);
+        }
+        if (page_fresh_cells) {
             res &= page_fresh_cells->ne[0] == (int64_t) blk*page_n_fresh(params.ubatch.n_tokens, blk);
         }
         if (page_blk_live) {
@@ -370,7 +414,10 @@ public:
     ggml_tensor * page_tail_idx    = nullptr; // I32 [blk, n_tokens]    the token's own block among those rows, -1 for none
     ggml_tensor * page_tail_live   = nullptr; // F32 [blk, n_tokens]    1 for its positions up to the token
     ggml_tensor * page_ring_idxs   = nullptr; // I64 [n_tokens]         with a window, the K/V cache rows the ubatch writes
-    int hkv = 0;
+    ggml_tensor * page_tail_devrow = nullptr; // F32 [blk, hkv*n_tokens] with a device cache, where it holds each tail entry, per group
+    int64_t       page_dev_tail    = 0;       // the device cache row of the first tail row
+    int  hkv    = 0;
+    bool paging = false; // the graph has a K/V pager
 
     const llama_kv_cache_msa_context * mctx;
 
@@ -525,6 +572,8 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
     int64_t          page_hkv     = 0;
     int64_t          page_n_fresh = 0;
     int              page_il      = 0;   // the next sparse layer among the paged layers
+    ggml_tensor *    page_dev_k   = nullptr; // the pager's cache in device memory, if it has one
+    ggml_tensor *    page_dev_v   = nullptr;
 
     if (msa_enabled) {
         const auto * mctx_msa = static_cast<const llama_kv_cache_msa_context *>(mctx);
@@ -572,6 +621,20 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     page_hkv = k->ne[1];
                     pager    = llama_kv_pager_get({(uint32_t) blk, (uint32_t) k->ne[0], n_sparse*(uint32_t) page_hkv});
                 }
+                // attention can read the pager's device cache in place if all sparse layers are on one device
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(k->view_src->buffer);
+                bool one_dev = true;
+                for (int il = 0; il < n_layer; ++il) {
+                    if (hparams.is_indexer_full(il)) {
+                        const ggml_tensor * kl = mctx_msa->get_base()->get_k(ctx0, il);
+                        one_dev = one_dev && ggml_backend_buffer_get_type(kl->view_src->buffer) == buft;
+                    }
+                }
+                if (pager && one_dev) {
+                    const int64_t n_tail = page_hkv*blk*llm_graph_input_msa::page_n_own(cparams.n_ubatch, blk);
+                    page_dev_k = llama_kv_pager_dev_k(pager, buft, n_tail);
+                    page_dev_v = llama_kv_pager_dev_v(pager, buft, n_tail);
+                }
             }
         }
         // with a window nothing but the pager can attend over the sparse layers
@@ -593,21 +656,29 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
         }
 
         if (pager) {
-            page_n_fresh = llm_graph_input_msa::page_n_fresh(n_tokens, blk);
-            inp->hkv = (int) page_hkv;
-            inp->page_fresh_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, blk*page_n_fresh);
-            inp->page_fresh_rows  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, blk*page_n_fresh, page_hkv);
+            inp->paging = true;
+            inp->hkv    = (int) page_hkv;
+            if (llm_graph_input_msa::page_need_put(mctx_msa, &ubatch, blk, n_ps)) {
+                page_n_fresh = llm_graph_input_msa::page_n_fresh(n_tokens, blk);
+                inp->page_fresh_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, blk*page_n_fresh);
+                inp->page_fresh_rows  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, blk*page_n_fresh, page_hkv);
+            }
             if (msa_paged) {
                 const int64_t n_own = llm_graph_input_msa::page_n_own(n_tokens, blk);
                 inp->page_blk_live  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nblk, n_tokens);
                 inp->page_tail_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, blk*n_own, page_hkv);
-                inp->page_tail_idx  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, blk, n_tokens);
+                if (page_dev_k) {
+                    inp->page_tail_devrow = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, blk, page_hkv*n_tokens);
+                    inp->page_dev_tail    = llama_kv_pager_dev_tail_first(pager);
+                } else {
+                    inp->page_tail_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, blk, n_tokens);
+                }
                 inp->page_tail_live = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, blk, n_tokens);
             }
             if (n_ring > 0) {
                 inp->page_ring_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
             }
-            for (ggml_tensor * t : { inp->page_fresh_cells, inp->page_fresh_rows, inp->page_blk_live, inp->page_tail_rows, inp->page_tail_idx, inp->page_tail_live, inp->page_ring_idxs }) {
+            for (ggml_tensor * t : { inp->page_fresh_cells, inp->page_fresh_rows, inp->page_blk_live, inp->page_tail_rows, inp->page_tail_idx, inp->page_tail_live, inp->page_ring_idxs, inp->page_tail_devrow }) {
                 if (t) {
                     ggml_set_input(t);
                     ggml_build_forward_expand(gf, t);
@@ -715,7 +786,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     v2 = ggml_view_2d(ctx0, v, D, HKV*v->ne[2], v->nb[1], 0);
                     // every whole block that this ubatch wrote to goes to the store, after its rows reach the cache
                     const int64_t n_rows = blk*page_n_fresh;
-                    for (int64_t h = 0; h < HKV; ++h) {
+                    for (int64_t h = 0; h < HKV && msa->page_fresh_cells; ++h) {
                         ggml_tensor * rows = ggml_view_1d(ctx0, msa->page_fresh_rows, n_rows, h*n_rows*sizeof(int32_t));
                         stored[h] = llama_kv_pager_build_put(ctx0, pager,
                                 ggml_get_rows(ctx0, k2, rows), ggml_get_rows(ctx0, v2, rows), msa->page_fresh_cells, pil*(int) HKV + (int) h);
@@ -742,47 +813,128 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                         ggml_build_forward_expand(gf, ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, args, 4, msa_page_check_op, 1, nullptr));
                     }
 
-                    // the cells of the picks' positions: [n_pick, Hd, T]
-                    ggml_tensor * tj = ggml_scale(ctx0, ggml_cast(ctx0, idx, GGML_TYPE_F32), (float) blk);
-                    tj = ggml_add(ctx0,
-                            ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, tj, 1, K*Hd*T), blk, K*Hd*T, 1, 1),
-                            ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) blk, 1.0f), blk, 1));
-                    ggml_tensor * cs = ggml_get_rows(ctx0,
-                            ggml_reshape_3d(ctx0, msa->pos_slot_f, 1, n_ps, 1),
-                            ggml_cast(ctx0, ggml_reshape_2d(ctx0, tj, n_pick*Hd*T, 1), GGML_TYPE_I32));
-                    cs = ggml_reshape_3d(ctx0, cs, n_pick, Hd, T);
+                    ggml_tensor * idx_f = ggml_scale(ctx0, ggml_cast(ctx0, idx, GGML_TYPE_F32), (float) blk);
 
-                    // whether each token reads each of its picks: [n_pick, Hd, T]
-                    ggml_tensor * lv = ggml_get_rows(ctx0,
+                    // the cells of the picks' positions: [n_pick, Hd, T]. with a device cache only to compare
+                    ggml_tensor * cs = nullptr;
+                    if (!page_dev_k || verify) {
+                        ggml_tensor * tj = ggml_add(ctx0,
+                                ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, idx_f, 1, K*Hd*T), blk, K*Hd*T, 1, 1),
+                                ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) blk, 1.0f), blk, 1));
+                        cs = ggml_get_rows(ctx0,
+                                ggml_reshape_3d(ctx0, msa->pos_slot_f, 1, n_ps, 1),
+                                ggml_cast(ctx0, ggml_reshape_2d(ctx0, tj, n_pick*Hd*T, 1), GGML_TYPE_I32));
+                        cs = ggml_reshape_3d(ctx0, cs, n_pick, Hd, T);
+                    }
+
+                    // whether each token reads each of its picks: [K, Hd, T], and per cell [n_pick, Hd, T]
+                    ggml_tensor * lv1 = ggml_get_rows(ctx0,
                             ggml_reshape_3d(ctx0, msa->page_blk_live, 1, nblk, T),
                             ggml_reshape_2d(ctx0, idx, K*Hd, T));
-                    lv = ggml_reshape_3d(ctx0, ggml_repeat_4d(ctx0, lv, blk, K*Hd, T, 1), n_pick, Hd, T);
+                    ggml_tensor * lv = ggml_reshape_3d(ctx0, ggml_repeat_4d(ctx0, lv1, blk, K*Hd, T, 1), n_pick, Hd, T);
+                    lv1 = ggml_reshape_3d(ctx0, lv1, K, Hd, T);
+
+                    // the first cell of each pick: [K, Hd, T]
+                    ggml_tensor * first = nullptr;
+                    if (page_dev_k) {
+                        first = ggml_get_rows(ctx0,
+                                ggml_reshape_3d(ctx0, msa->pos_slot_f, 1, n_ps, 1),
+                                ggml_cast(ctx0, ggml_reshape_2d(ctx0, idx_f, K*Hd*T, 1), GGML_TYPE_I32));
+                        first = ggml_reshape_3d(ctx0, first, K, Hd, T);
+                    }
+
+                    if (page_dev_k) {
+                        // the picked blocks stay in the pager's device cache, and one read serves all groups: only
+                        // where each block is crosses from the host. C = Hd*T columns, one per token and group
+                        const int64_t C      = Hd*T;
+                        const size_t  nb_row = page_dev_k->nb[1];
+                        const size_t  tail_0 = (size_t) llama_kv_pager_dev_tail_first(pager)*nb_row;
+
+                        // the rows of the tokens' own blocks go next to the cached blocks, group after group
+                        ggml_tensor * tail_rows = ggml_reshape_1d(ctx0, msa->page_tail_rows, n_pool*HKV);
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_get_rows(ctx0, k2, tail_rows),
+                                    ggml_view_2d(ctx0, page_dev_k, D, n_pool*HKV, nb_row, tail_0)));
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_get_rows(ctx0, v2, tail_rows),
+                                    ggml_view_2d(ctx0, page_dev_v, D, n_pool*HKV, nb_row, tail_0)));
+
+                        // comparing takes a copy of every picked row from the K/V cache
+                        ggml_tensor * pick_rows = !verify ? nullptr : ggml_cast(ctx0, ggml_reshape_1d(ctx0, ggml_add(ctx0,
+                                        ggml_scale(ctx0, cs, (float) HKV),
+                                        ggml_reshape_3d(ctx0, ggml_arange(ctx0, 0.0f, (float) HKV, 1.0f), 1, Hd, 1)), n_pick*C), GGML_TYPE_I32);
+
+                        ggml_tensor * at = llama_kv_pager_build_slots_dev(ctx0, pager,
+                                ggml_cast(ctx0, ggml_reshape_2d(ctx0, first, K, C), GGML_TYPE_I32), ggml_reshape_2d(ctx0, lv1, K, C),
+                                stored.back(),
+                                verify ? ggml_get_rows(ctx0, k2, pick_rows) : nullptr,
+                                verify ? ggml_get_rows(ctx0, v2, pick_rows) : nullptr, pil*(int) HKV, (int) HKV);
+
+                        // per column: its picks, its own block, then padding. a pick's cells follow its first. a
+                        // skipped pick and padding read row 0 under a -inf mask
+                        ggml_tensor * pad  = n_pad > 0 ? ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, C), 0.0f) : nullptr;
+                        ggml_tensor * rows = ggml_add(ctx0,
+                                ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, at, 1, K*C), blk, K*C, 1, 1),
+                                ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) blk, 1.0f), blk, 1));
+                        rows = ggml_concat(ctx0, ggml_reshape_2d(ctx0, rows, n_pick, C), msa->page_tail_devrow, 0);
+                        ggml_tensor * live = ggml_concat(ctx0, ggml_reshape_2d(ctx0, lv, n_pick, C),
+                                ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, msa->page_tail_live, blk, 1, T), blk, Hd, T, 1), blk, C), 0);
+                        if (pad) {
+                            rows = ggml_concat(ctx0, rows, pad, 0);
+                            live = ggml_concat(ctx0, live, pad, 0);
+                        }
+                        rows = ggml_cast(ctx0, rows, GGML_TYPE_I32);
+
+                        // log maps 1 to 0 and 0 to -inf
+                        ggml_tensor * mask = ggml_cast(ctx0, ggml_log(ctx0, live), GGML_TYPE_F16);
+                        mask = ggml_reshape_4d(ctx0, mask, n_all, 1, 1, C);
+                        cb(mask, "kq_mask_msa_paged", il);
+
+                        const size_t  nb_head = ggml_row_size(page_dev_k->type, D);
+                        ggml_tensor * k_sel   = ggml_view_3d(ctx0, page_dev_k, D, 1, page_dev_k->ne[1], nb_head, nb_row, 0);
+                        ggml_tensor * v_sel   = ggml_view_3d(ctx0, page_dev_v, D, 1, page_dev_v->ne[1], nb_head, nb_row, 0);
+
+                        // the query heads of a group are adjacent, so a column is the Gp heads of one group and token
+                        ggml_tensor * q = ggml_reshape_3d(ctx0, ggml_is_contiguous(Qcur) ? Qcur : ggml_cont(ctx0, Qcur), D, Gp, C);
+                        ggml_tensor * o = build_attn_mha(q, k_sel, v_sel, mask, rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+                        return ggml_reshape_2d(ctx0, ggml_is_contiguous(o) ? o : ggml_cont(ctx0, o), D*Gp*Hd, T);
+                    }
 
                     ggml_tensor * out = nullptr;
                     for (int64_t h = 0; h < HKV; ++h) {
                         const int pl = pil*(int) HKV + (int) h;
 
-                        ggml_tensor * cells_f = ggml_cont(ctx0, ggml_view_3d(ctx0, cs, n_pick, 1, T, cs->nb[1], cs->nb[2], h*cs->nb[1]));
-                        ggml_tensor * live_h  = ggml_cont(ctx0, ggml_view_3d(ctx0, lv, n_pick, 1, T, lv->nb[1], lv->nb[2], h*lv->nb[1]));
-                        cells_f = ggml_reshape_2d(ctx0, cells_f, n_pick, T);
-                        live_h  = ggml_reshape_2d(ctx0, live_h,  n_pick, T);
+                        // the part of group h: [n, Hd, T] -> [n, T]
+                        auto of_group = [&](ggml_tensor * t) {
+                            return ggml_reshape_2d(ctx0,
+                                    ggml_cont(ctx0, ggml_view_3d(ctx0, t, t->ne[0], 1, T, t->nb[1], t->nb[2], h*t->nb[1])), t->ne[0], T);
+                        };
+                        ggml_tensor * cells_f = cs ? of_group(cs) : nullptr;
+                        ggml_tensor * live_h  = of_group(lv);
 
                         ggml_tensor * tail_rows = ggml_view_1d(ctx0, msa->page_tail_rows, n_pool, h*n_pool*sizeof(int32_t));
                         // comparing takes a copy of every picked row from the K/V cache
                         ggml_tensor * pick_rows = !verify ? nullptr : ggml_cast(ctx0,
                                 ggml_reshape_1d(ctx0, ggml_scale_bias(ctx0, cells_f, (float) HKV, (float) h), n_pick*T), GGML_TYPE_I32);
 
-                        ggml_tensor * kv = llama_kv_pager_build_get(ctx0, pager, ggml_cast(ctx0, cells_f, GGML_TYPE_I32), live_h, stored[h],
-                                ggml_get_rows(ctx0, k2, tail_rows), ggml_get_rows(ctx0, v2, tail_rows), n_blocks_max,
-                                verify ? ggml_get_rows(ctx0, k2, pick_rows) : nullptr,
-                                verify ? ggml_get_rows(ctx0, v2, pick_rows) : nullptr, pl);
+                        ggml_tensor * tail_k  = ggml_get_rows(ctx0, k2, tail_rows);
+                        ggml_tensor * tail_v  = ggml_get_rows(ctx0, v2, tail_rows);
+                        ggml_tensor * ver_k   = verify ? ggml_get_rows(ctx0, k2, pick_rows) : nullptr;
+                        ggml_tensor * ver_v   = verify ? ggml_get_rows(ctx0, v2, pick_rows) : nullptr;
 
                         // per token: its picks, its own block, then padding
+                        ggml_tensor * pad  = n_pad > 0 ? ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, T), 0.0f) : nullptr;
                         ggml_tensor * live = ggml_concat(ctx0, live_h, msa->page_tail_live, 0);
-                        if (n_pad > 0) {
-                            live = ggml_concat(ctx0, live, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_pad, T), 0.0f), 0);
+                        if (pad) {
+                            live = ggml_concat(ctx0, live, pad, 0);
                         }
-                        ggml_tensor * rows = llama_kv_pager_build_rows(ctx0, pager, kv, live, pl, msa->page_tail_idx);
+
+                        ggml_tensor * kv   = nullptr; // K rows, then V rows
+                        ggml_tensor * rows = nullptr;
+                        size_t        nb_v = 0;       // where the V rows start
+                        ggml_tensor * cells_h = ggml_cast(ctx0, cells_f, GGML_TYPE_I32);
+                        kv   = llama_kv_pager_build_get(ctx0, pager, cells_h, live_h, stored[h] ? stored[h] : cells_h,
+                                tail_k, tail_v, n_blocks_max, ver_k, ver_v, pl);
+                        rows = llama_kv_pager_build_rows(ctx0, pager, kv, live, pl, msa->page_tail_idx);
+                        nb_v = kv->nb[2];
 
                         // log maps 1 to 0 and 0 to -inf
                         ggml_tensor * mask = ggml_cast(ctx0, ggml_log(ctx0, live), GGML_TYPE_F16);
@@ -791,7 +943,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
                         const size_t  nb_head = ggml_row_size(kv->type, D);
                         ggml_tensor * k_sel   = ggml_view_3d(ctx0, kv, D, 1, kv->ne[1], nb_head, kv->nb[1], 0);
-                        ggml_tensor * v_sel   = ggml_view_3d(ctx0, kv, D, 1, kv->ne[1], nb_head, kv->nb[1], kv->nb[2]);
+                        ggml_tensor * v_sel   = ggml_view_3d(ctx0, kv, D, 1, kv->ne[1], nb_head, kv->nb[1], nb_v);
 
                         // the query heads of this group, one query per row list
                         ggml_tensor * q_h = ggml_view_3d(ctx0, Qcur, D, Gp, T, Qcur->nb[1], Qcur->nb[2], h*Gp*Qcur->nb[1]);

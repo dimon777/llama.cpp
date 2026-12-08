@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <cstdint>
 
@@ -18,6 +19,9 @@
 //                     issues their NVMe commands. needs a CUDA build, MFlashKV's `make cuda-local`, and
 //                     CAP_SYS_RAWIO. LLAMA_KV_PAGER_GPU selects the GPU (default 0)
 //   LLAMA_KV_PAGER_SLOTS=N    blocks the cache holds (default 16384)
+//   LLAMA_KV_PAGER_VRAM_SLOTS=N  blocks of a second cache in the memory of the device that runs attention, in front
+//                             of the first. attention reads its rows in place, so a block found there is not
+//                             copied anywhere. for graphs that support it (see llama_kv_pager_dev_k)
 //   LLAMA_KV_PAGER_DIRECT=1   file store bypasses the page cache
 //   LLAMA_KV_PAGER_THREADS=N  threads that read and write the file store at once (default 16)
 //   LLAMA_KV_PAGER_VERIFY=1   compare the paged rows with the K/V cache tensor, for decoding without a window
@@ -87,3 +91,40 @@ ggml_tensor * llama_kv_pager_build_rows(
         ggml_tensor    * live,
         int              il,
         ggml_tensor    * tail_idx = nullptr);
+
+// device cache
+//
+// The cache above is host memory: every read copies the picked blocks to the device that runs attention. A
+// device cache keeps blocks in that device's memory and attention reads them there through a row list, so
+// only a block that is not in it yet is copied.
+
+// the K or V rows of the device cache, F16 [row_elems, n_rows], created on the first call in buft with room for
+// n_tail rows that are not in a block. nullptr without LLAMA_KV_PAGER_VRAM_SLOTS, or when the cache exists in
+// another buffer type or with less room
+ggml_tensor * llama_kv_pager_dev_k(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail);
+ggml_tensor * llama_kv_pager_dev_v(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail);
+
+// where the rows that are not in a block go: copy them to rows [first, first + n_tail) of both tensors before
+// the attention that uses the row list below
+int64_t llama_kv_pager_dev_tail_first(const llama_kv_pager * pager);
+
+// brings the blocks that the tokens of a ubatch picked into the device cache and says where they are. only
+// this small list crosses between the device and the host
+// first: I32 [n_picks, n_il*n_tokens], the first cell of each token's picks. one call can cover n_il paged layers
+//        that share their cells, such as the head groups of a layer: column c is of layer il + c % n_il
+// live:  F32 of the same shape, zero for a pick to skip
+// after: optional, the result of llama_kv_pager_build_put of this graph
+// verify_k, verify_v: optional F32 [row_elems, block_cells*n_picks*n_il*n_tokens], the picks' rows to compare with
+// returns F32 of the shape of first: the device cache row of each pick's first cell, its other cells follow. 0 for
+// a skipped pick. the graph makes the row lists for ggml_flash_attn_ext_rows from it
+// one call may not pick more distinct blocks than the device cache holds
+ggml_tensor * llama_kv_pager_build_slots_dev(
+        ggml_context   * ctx,
+        llama_kv_pager * pager,
+        ggml_tensor    * first,
+        ggml_tensor    * live,
+        ggml_tensor    * after,
+        ggml_tensor    * verify_k,
+        ggml_tensor    * verify_v,
+        int              il,
+        int              n_il = 1);
