@@ -74,6 +74,15 @@ set(LLAMA_MFLASHKV_DIR "" CACHE PATH "llama: path to an MFlashKV checkout, enabl
 if (LLAMA_MFLASHKV_DIR)
     target_include_directories(llama PRIVATE ${LLAMA_MFLASHKV_DIR}/include)
     target_compile_definitions(llama PRIVATE LLAMA_KV_PAGER)
+
+    # the store on same-host SSDs that the GPU drives, if MFlashKV's `make cuda-local` was run
+    set(LLAMA_MFLASHKV_CUDA_LOCAL ${LLAMA_MFLASHKV_DIR}/build/cuda-local/libmflashkv_cuda_local.a)
+    if (GGML_CUDA AND EXISTS ${LLAMA_MFLASHKV_CUDA_LOCAL})
+        find_package(CUDAToolkit REQUIRED)
+        target_link_libraries(llama PRIVATE ${LLAMA_MFLASHKV_CUDA_LOCAL} CUDA::cudart CUDA::cuda_driver)
+        target_compile_definitions(llama PRIVATE LLAMA_KV_PAGER_SSD)
+        message(STATUS "K/V pager: SSD store from ${LLAMA_MFLASHKV_CUDA_LOCAL}")
+    endif()
 endif()
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 

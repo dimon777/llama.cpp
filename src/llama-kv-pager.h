@@ -11,7 +11,12 @@
 // rows of a group of consecutive cells of one layer. The graph writes each block when it completes and
 // reads the blocks its indexer picks, so attention never needs the full K/V cache tensor.
 //
-// Enabled by LLAMA_KV_PAGER=mem or LLAMA_KV_PAGER=file:<path> in a build with LLAMA_MFLASHKV_DIR set.
+// Enabled by LLAMA_KV_PAGER in a build with LLAMA_MFLASHKV_DIR set:
+//   mem               the store is host memory
+//   file:<path>       a file or block device
+//   ssd:<n>[,<n>...]  SSDs owned by MFlashKV's mflashkv_target module, striped in the listed order. the GPU
+//                     issues their NVMe commands. needs a CUDA build, MFlashKV's `make cuda-local`, and
+//                     CAP_SYS_RAWIO. LLAMA_KV_PAGER_GPU selects the GPU (default 0)
 //   LLAMA_KV_PAGER_SLOTS=N    blocks the cache holds (default 16384)
 //   LLAMA_KV_PAGER_DIRECT=1   file store bypasses the page cache
 //   LLAMA_KV_PAGER_THREADS=N  threads that read and write the file store at once (default 16)

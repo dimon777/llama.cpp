@@ -5,6 +5,9 @@
 #ifdef LLAMA_KV_PAGER
 
 #include "mflashkv/kvcache.hpp"
+#ifdef LLAMA_KV_PAGER_SSD
+#include "mflashkv/cuda_local_kvstore.hpp"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -91,8 +94,47 @@ static std::unique_ptr<llama_kv_pager> pager_create(const llama_kv_pager_geometr
             return nullptr;
         }
         pager->store = std::move(file);
+#ifdef LLAMA_KV_PAGER_SSD
+    } else if (m.rfind("ssd:", 0) == 0) {
+        // the SSDs' indices in the mflashkv_target module's bdfs list, in stripe order
+        std::vector<uint32_t> controllers;
+        for (const char * c = m.c_str() + 4; *c != '\0';) {
+            char * end = nullptr;
+            controllers.push_back((uint32_t) std::strtoul(c, &end, 10));
+            if (end == c || (*end != ',' && *end != '\0')) {
+                LLAMA_LOG_ERROR("%s: LLAMA_KV_PAGER=ssd:<n>[,<n>...] takes SSD indices, got '%s'\n", __func__, mode);
+                return nullptr;
+            }
+            c = *end == ',' ? end + 1 : end;
+        }
+        auto env_is = [](const char * name, const char * value) {
+            const char * v = std::getenv(name);
+            return v != nullptr && std::strcmp(v, value) == 0;
+        };
+        const char * gpu = std::getenv("LLAMA_KV_PAGER_GPU");
+
+        cuda_local::StripeOptions options;
+        options.gpu         = gpu != nullptr ? std::atoi(gpu) : 0;
+        options.controllers = controllers.data();
+        options.drives      = (uint32_t) controllers.size();
+        // the fallbacks of the MFlashKV examples
+        if (env_is("MFLASHKV_QUEUE_MEMORY", "host")) {
+            options.queue_memory = cuda_local::QueueMemory::Host;
+        }
+        if (env_is("MFLASHKV_DOORBELL", "relay")) {
+            options.doorbell = cuda_local::DoorbellPath::Relay;
+        }
+        auto ssd = std::make_unique<cuda_local::StripeStore>(pager->block_bytes);
+        const int rc = ssd->open(options);
+        if (rc != 0) {
+            LLAMA_LOG_ERROR("%s: cannot open %zu SSDs through /dev/mflashkv_target: %s\n", __func__, controllers.size(), std::strerror(-rc));
+            return nullptr;
+        }
+        LLAMA_LOG_INFO("%s: %zu SSDs, room for %" PRIu64 " blocks\n", __func__, controllers.size(), ssd->blocks());
+        pager->store = std::move(ssd);
+#endif
     } else {
-        LLAMA_LOG_ERROR("%s: LLAMA_KV_PAGER must be 'mem' or 'file:<path>', got '%s'\n", __func__, mode);
+        LLAMA_LOG_ERROR("%s: LLAMA_KV_PAGER must be 'mem', 'file:<path>' or, built with MFlashKV's cuda-local library, 'ssd:<n>[,<n>...]', got '%s'\n", __func__, mode);
         return nullptr;
     }
 

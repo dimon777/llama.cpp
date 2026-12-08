@@ -1225,7 +1225,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         }
     }
     // a ring cache has no row for most cells, so nothing but the pager can attend over it
-    GGML_ASSERT(page.pager != nullptr || inp->mctx->get_n_ring() == 0);
+    if (page.pager == nullptr && inp->mctx->get_n_ring() > 0) {
+        GGML_ABORT("LLAMA_KV_PAGER_WINDOW is set, but the K/V pager did not start: see the error above, or unset the window");
+    }
 
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
 
