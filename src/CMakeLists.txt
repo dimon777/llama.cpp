@@ -83,6 +83,17 @@ if (LLAMA_MFLASHKV_DIR)
         target_compile_definitions(llama PRIVATE LLAMA_KV_PAGER_SSD)
         message(STATUS "K/V pager: SSD store from ${LLAMA_MFLASHKV_CUDA_LOCAL}")
     endif()
+
+    # the same store for Radeon GPUs, if MFlashKV's `make hip` was run
+    set(LLAMA_MFLASHKV_HIP_ARCH "gfx1201" CACHE STRING "llama: GPU architecture MFlashKV's HIP library was built for")
+    set(LLAMA_MFLASHKV_HIP ${LLAMA_MFLASHKV_DIR}/build/hip/${LLAMA_MFLASHKV_HIP_ARCH}/libmflashkv_hip.a)
+    if (GGML_HIP AND EXISTS ${LLAMA_MFLASHKV_HIP})
+        find_package(hip REQUIRED)
+        find_package(hsa-runtime64 REQUIRED)
+        target_link_libraries(llama PRIVATE ${LLAMA_MFLASHKV_HIP} hip::host hsa-runtime64::hsa-runtime64)
+        target_compile_definitions(llama PRIVATE LLAMA_KV_PAGER_SSD LLAMA_KV_PAGER_SSD_HIP)
+        message(STATUS "K/V pager: SSD store from ${LLAMA_MFLASHKV_HIP}")
+    endif()
 endif()
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 

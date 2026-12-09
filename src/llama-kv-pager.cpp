@@ -7,8 +7,12 @@
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "mflashkv/kvcache.hpp"
-#ifdef LLAMA_KV_PAGER_SSD
+#if defined(LLAMA_KV_PAGER_SSD_HIP)
+#include "mflashkv/hip_kvstore.hpp"
+namespace ssd_io = mflashkv::hip;
+#elif defined(LLAMA_KV_PAGER_SSD)
 #include "mflashkv/cuda_local_kvstore.hpp"
+namespace ssd_io = mflashkv::cuda_local;
 #endif
 
 #include <algorithm>
@@ -157,18 +161,21 @@ static std::unique_ptr<llama_kv_pager> pager_create(const llama_kv_pager_geometr
         };
         const char * gpu = std::getenv("LLAMA_KV_PAGER_GPU");
 
-        cuda_local::StripeOptions options;
+        ssd_io::StripeOptions options;
         options.gpu         = gpu != nullptr ? std::atoi(gpu) : 0;
         options.controllers = controllers.data();
         options.drives      = (uint32_t) controllers.size();
-        // the fallbacks of the MFlashKV examples
+        // the choices of the MFlashKV examples; the default doorbell path depends on the backend
         if (env_is("MFLASHKV_QUEUE_MEMORY", "host")) {
-            options.queue_memory = cuda_local::QueueMemory::Host;
+            options.queue_memory = ssd_io::QueueMemory::Host;
         }
         if (env_is("MFLASHKV_DOORBELL", "relay")) {
-            options.doorbell = cuda_local::DoorbellPath::Relay;
+            options.doorbell = ssd_io::DoorbellPath::Relay;
         }
-        auto ssd = std::make_unique<cuda_local::StripeStore>(pager->block_bytes);
+        if (env_is("MFLASHKV_DOORBELL", "direct")) {
+            options.doorbell = ssd_io::DoorbellPath::Direct;
+        }
+        auto ssd = std::make_unique<ssd_io::StripeStore>(pager->block_bytes);
         const int rc = ssd->open(options);
         if (rc != 0) {
             LLAMA_LOG_ERROR("%s: cannot open %zu SSDs through /dev/mflashkv_target: %s\n", __func__, controllers.size(), std::strerror(-rc));
@@ -178,7 +185,7 @@ static std::unique_ptr<llama_kv_pager> pager_create(const llama_kv_pager_geometr
         pager->store = std::move(ssd);
 #endif
     } else {
-        LLAMA_LOG_ERROR("%s: LLAMA_KV_PAGER must be 'mem', 'file:<path>' or, built with MFlashKV's cuda-local library, 'ssd:<n>[,<n>...]', got '%s'\n", __func__, mode);
+        LLAMA_LOG_ERROR("%s: LLAMA_KV_PAGER must be 'mem', 'file:<path>' or, built with MFlashKV's cuda-local or hip library, 'ssd:<n>[,<n>...]', got '%s'\n", __func__, mode);
         return nullptr;
     }
 

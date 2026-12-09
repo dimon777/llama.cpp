@@ -16,8 +16,9 @@
 //   mem               the store is host memory
 //   file:<path>       a file or block device
 //   ssd:<n>[,<n>...]  SSDs owned by MFlashKV's mflashkv_target module, striped in the listed order. the GPU
-//                     issues their NVMe commands. needs a CUDA build, MFlashKV's `make cuda-local`, and
-//                     CAP_SYS_RAWIO. LLAMA_KV_PAGER_GPU selects the GPU (default 0)
+//                     issues their NVMe commands. needs a CUDA build with MFlashKV's `make cuda-local` or a
+//                     HIP build with its `make hip`, and CAP_SYS_RAWIO. LLAMA_KV_PAGER_GPU selects the GPU
+//                     (default 0)
 //   LLAMA_KV_PAGER_SLOTS=N    blocks the cache holds (default 16384)
 //   LLAMA_KV_PAGER_VRAM_SLOTS=N  blocks of a second cache in the memory of the device that runs attention, in front
 //                             of the first. attention reads its rows in place, so a block found there is not
