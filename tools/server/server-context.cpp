@@ -4304,12 +4304,21 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
+                        slot.prompt.tokens.keep_first(n_past);
+
+                        // a K/V cache that keeps only its newest rows (LLAMA_KV_PAGER_WINDOW) cannot go back further
+                        // than those rows reach: the prompt is then processed from its start
+                        if (n_past > 0 && !llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, slot.prompt.tokens.pos_next(), -1)) {
+                            SLT_WRN(slot, "the context cannot go back to %d cached tokens, processing the whole prompt\n", n_past);
+                            n_past = 0;
+                            slot.prompt.tokens.keep_first(0);
+                            slot.prompt.checkpoints.clear();
+                        }
+
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
                         metrics.add_prompt_cached(n_past);
-
-                        slot.prompt.tokens.keep_first(n_past);
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
