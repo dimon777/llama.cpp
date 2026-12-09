@@ -1633,6 +1633,15 @@ private:
             params_base.cache_idle_slots = false;
         }
 
+        // a K/V cache that keeps only its newest rows (LLAMA_KV_PAGER_WINDOW) cannot save or restore its state:
+        // an empty sequence then reports no state size at all, where any other cache reports its header
+        if (llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_NONE) == 0) {
+            SRV_WRN("%s", "this context cannot save its state: prompt cache, idle slot saving and context checkpoints are disabled\n");
+            params_base.cache_ram_mib     = 0;
+            params_base.cache_idle_slots  = false;
+            params_base.n_ctx_checkpoints = 0;
+        }
+
         if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
