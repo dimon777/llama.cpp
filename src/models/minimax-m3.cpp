@@ -572,8 +572,8 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
     int64_t          page_hkv     = 0;
     int64_t          page_n_fresh = 0;
     int              page_il      = 0;   // the next sparse layer among the paged layers
-    ggml_tensor *    page_dev_k   = nullptr; // the pager's cache in device memory, if it has one
-    ggml_tensor *    page_dev_v   = nullptr;
+    bool             page_dev_ok  = false;   // the pager has a cache in the memory of every device with sparse layers
+    int64_t          page_dev_n_tail = 0;
 
     if (msa_enabled) {
         const auto * mctx_msa = static_cast<const llama_kv_cache_msa_context *>(mctx);
@@ -603,7 +603,8 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
         // page the K/V blocks when the cache layout allows it: one stream of unrotated F16 rows. a block is the
         // rows of one head group, as each group picks its own blocks
-        if (llama_kv_pager_enabled() && cparams.n_seq_max == 1 && ns == 1 && blk > 1) {
+        // the pager's host operations cannot run on tensors that are split across devices
+        if (llama_kv_pager_enabled() && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && cparams.n_seq_max == 1 && ns == 1 && blk > 1) {
             int      il_first = -1;
             uint32_t n_sparse = 0;
             bool     rot      = false;
@@ -621,19 +622,17 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     page_hkv = k->ne[1];
                     pager    = llama_kv_pager_get({(uint32_t) blk, (uint32_t) k->ne[0], n_sparse*(uint32_t) page_hkv});
                 }
-                // attention can read the pager's device cache in place if all sparse layers are on one device
-                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(k->view_src->buffer);
-                bool one_dev = true;
-                for (int il = 0; il < n_layer; ++il) {
-                    if (hparams.is_indexer_full(il)) {
-                        const ggml_tensor * kl = mctx_msa->get_base()->get_k(ctx0, il);
-                        one_dev = one_dev && ggml_backend_buffer_get_type(kl->view_src->buffer) == buft;
+                // attention can read the pager's device cache in place: one cache for each device with sparse layers
+                if (pager) {
+                    page_dev_n_tail = page_hkv*blk*llm_graph_input_msa::page_n_own(cparams.n_ubatch, blk);
+                    page_dev_ok     = true;
+                    for (int il = 0; il < n_layer; ++il) {
+                        if (hparams.is_indexer_full(il)) {
+                            const ggml_tensor * kl = mctx_msa->get_base()->get_k(ctx0, il);
+                            page_dev_ok = page_dev_ok &&
+                                llama_kv_pager_dev_k(pager, ggml_backend_buffer_get_type(kl->view_src->buffer), page_dev_n_tail) != nullptr;
+                        }
                     }
-                }
-                if (pager && one_dev) {
-                    const int64_t n_tail = page_hkv*blk*llm_graph_input_msa::page_n_own(cparams.n_ubatch, blk);
-                    page_dev_k = llama_kv_pager_dev_k(pager, buft, n_tail);
-                    page_dev_v = llama_kv_pager_dev_v(pager, buft, n_tail);
                 }
             }
         }
@@ -669,7 +668,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                 inp->page_tail_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, blk*n_own, page_hkv);
                 // a read that may pick more blocks than the device cache holds goes through the host cache
                 const int64_t n_picked = std::min<int64_t>((int64_t) std::min<int64_t>(mm.msa_p.topk_blocks, nblk)*n_tokens, nblk)*page_hkv;
-                if (page_dev_k && n_picked <= (int64_t) llama_kv_pager_dev_slots(pager)) {
+                if (page_dev_ok && n_picked <= (int64_t) llama_kv_pager_dev_slots(pager)) {
                     inp->page_tail_devrow = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, blk, page_hkv*n_tokens);
                     inp->page_dev_tail    = llama_kv_pager_dev_tail_first(pager);
                 } else {
@@ -851,6 +850,9 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                         // the picked blocks stay in the pager's device cache, and one read serves all groups: only
                         // where each block is crosses from the host. C = Hd*T columns, one per token and group
                         const int64_t C      = Hd*T;
+                        ggml_backend_buffer_type_t dev_buft = ggml_backend_buffer_get_type(k->view_src->buffer);
+                        ggml_tensor * page_dev_k = llama_kv_pager_dev_k(pager, dev_buft, page_dev_n_tail);
+                        ggml_tensor * page_dev_v = llama_kv_pager_dev_v(pager, dev_buft, page_dev_n_tail);
                         const size_t  nb_row = page_dev_k->nb[1];
                         const size_t  tail_0 = (size_t) llama_kv_pager_dev_tail_first(pager)*nb_row;
 
@@ -866,7 +868,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                                         ggml_scale(ctx0, cs, (float) HKV),
                                         ggml_reshape_3d(ctx0, ggml_arange(ctx0, 0.0f, (float) HKV, 1.0f), 1, Hd, 1)), n_pick*C), GGML_TYPE_I32);
 
-                        ggml_tensor * at = llama_kv_pager_build_slots_dev(ctx0, pager,
+                        ggml_tensor * at = llama_kv_pager_build_slots_dev(ctx0, pager, page_dev_k,
                                 ggml_cast(ctx0, ggml_reshape_2d(ctx0, first, K, C), GGML_TYPE_I32), ggml_reshape_2d(ctx0, lv1, K, C),
                                 stored.back(),
                                 verify ? ggml_get_rows(ctx0, k2, pick_rows) : nullptr,

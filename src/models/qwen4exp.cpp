@@ -896,7 +896,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
 
-    if (llama_kv_pager_enabled()) {
+    // the pager's host operations cannot run on tensors that are split across devices
+    if (llama_kv_pager_enabled() && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
         inp->page_tail_rows   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (kpool - 1)*n_tokens);
         // n_new covers pooling a whole context again. with a ring cache only the blocks that this ubatch
         // writes are stored, see set_input_page
@@ -1163,7 +1164,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
             // the first cell of each pick
             ggml_tensor * first = ggml_cont(ctx0, ggml_view_2d(ctx0, page.cells, 1, n_top*n_tokens, kpool*sizeof(int32_t), 0));
-            ggml_tensor * at = llama_kv_pager_build_slots_dev(ctx0, page.pager,
+            ggml_tensor * at = llama_kv_pager_build_slots_dev(ctx0, page.pager, page.dev_k,
                     ggml_reshape_2d(ctx0, first, n_top, n_tokens), page.live_pick, stored, ver_k, ver_v, page.il);
 
             // row lists: a pick's cells follow its first. a skipped pick, an absent tail cell and padding
@@ -1272,8 +1273,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
             page.n_pool      = inp_kpool->pool_cells->ne[0];
             page.ring        = inp->mctx->get_n_ring() > 0;
 
-            // attention can read the pager's device cache in place. the cache is in the memory of the first
-            // device that asks: a layer on another device gets none and reads through the host cache
+            // attention can read the pager's device cache in place. each device has its own
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(k->view_src->buffer);
             const int64_t n_tail = (int64_t) (inp_kpool->kpool - 1)*cparams.n_ubatch;
             page.dev_k = llama_kv_pager_dev_k(page.pager, buft, n_tail);

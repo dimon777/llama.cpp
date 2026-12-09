@@ -3101,7 +3101,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 
                 // with a K/V pager the sparse layers read old rows from its store, so the cache can keep a window
                 // of the newest ones for them: a ubatch and the block that its first token may be in
-                uint32_t n_ring = llama_kv_pager_window(cparams.n_ubatch + hparams.indexer_block_size);
+                uint32_t n_ring = split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 0 : llama_kv_pager_window(cparams.n_ubatch + hparams.indexer_block_size);
                 if (n_ring > 0 && !(cparams.flash_attn && cparams.n_seq_max == 1 && hparams.indexer_block_size > 1 &&
                             params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16)) {
                     LLAMA_LOG_WARN("%s: LLAMA_KV_PAGER_WINDOW ignored, it needs flash attention, an F16 cache and one sequence\n", __func__);
@@ -3548,7 +3548,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         // keep a window of the newest ones. only if every attention layer can be paged
                         uint32_t attn_n_ring = 0;
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0) {
-                            attn_n_ring = llama_kv_pager_window(cparams.n_ubatch + hparams.indexer_kpool);
+                            attn_n_ring = split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 0 : llama_kv_pager_window(cparams.n_ubatch + hparams.indexer_kpool);
                             bool can_page = cparams.flash_attn && cparams.n_seq_max == 1 &&
                                 params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16 &&
                                 params.ctx_type != LLAMA_CONTEXT_TYPE_MTP;

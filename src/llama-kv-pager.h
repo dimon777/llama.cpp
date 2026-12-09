@@ -99,9 +99,10 @@ ggml_tensor * llama_kv_pager_build_rows(
 // device cache keeps blocks in that device's memory and attention reads them there through a row list, so
 // only a block that is not in it yet is copied.
 
-// the K or V rows of the device cache, F16 [row_elems, n_rows], created on the first call in buft with room for
-// n_tail rows that are not in a block. nullptr without LLAMA_KV_PAGER_VRAM_SLOTS, or when the cache exists in
-// another buffer type or with less room
+// the K or V rows of the device cache in buft, F16 [row_elems, n_rows], created on the first call for that buffer
+// type with room for n_tail rows that are not in a block. every device that holds paged layers gets its own cache
+// of LLAMA_KV_PAGER_VRAM_SLOTS blocks. nullptr without that setting, when the cache cannot be allocated, or when
+// the caches exist with less room for such rows
 ggml_tensor * llama_kv_pager_dev_k(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail);
 ggml_tensor * llama_kv_pager_dev_v(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail);
 
@@ -112,7 +113,8 @@ uint32_t llama_kv_pager_dev_slots(const llama_kv_pager * pager);
 // the attention that uses the row list below
 int64_t llama_kv_pager_dev_tail_first(const llama_kv_pager * pager);
 
-// brings the blocks that the tokens of a ubatch picked into the device cache and says where they are. only
+// brings the blocks that the tokens of a ubatch picked into the device cache that dev_k belongs to and says where
+// they are. only
 // this small list crosses between the device and the host
 // first: I32 [n_picks, n_il*n_tokens], the first cell of each token's picks. one call can cover n_il paged layers
 //        that share their cells, such as the head groups of a layer: column c is of layer il + c % n_il
@@ -125,6 +127,7 @@ int64_t llama_kv_pager_dev_tail_first(const llama_kv_pager * pager);
 ggml_tensor * llama_kv_pager_build_slots_dev(
         ggml_context   * ctx,
         llama_kv_pager * pager,
+        ggml_tensor    * dev_k,
         ggml_tensor    * first,
         ggml_tensor    * live,
         ggml_tensor    * after,

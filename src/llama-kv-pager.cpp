@@ -26,6 +26,20 @@ using namespace mflashkv;
 
 struct llama_kv_pager {
     // one per layer, the userdata of that layer's ops
+    // a cache of blocks in one device's memory: slot s holds the rows [s*block_cells, (s + 1)*block_cells) of k and v
+    struct dev_cache {
+        ggml_backend_buffer_type_t buft = nullptr;
+        ggml_context_ptr           ctx;
+        ggml_backend_buffer_ptr    buf;
+        ggml_tensor *              k = nullptr;
+        ggml_tensor *              v = nullptr;
+        std::vector<uint64_t>      id;    // the block in each slot, UINT64_MAX for none
+        std::vector<uint64_t>      stamp; // the read that last used the slot
+        std::vector<uint8_t>       ref;   // used since the eviction hand last passed
+        std::unordered_map<uint64_t, uint32_t> map;
+        uint32_t                   hand = 0;
+    };
+
     struct layer {
         llama_kv_pager * pager;
         uint32_t         il;
@@ -33,6 +47,7 @@ struct llama_kv_pager {
         std::vector<int32_t> pick_block; // each pick's block in the read's output, -1 when it is not live
         uint32_t             n_blocks = 0;
         uint32_t             n_il     = 1; // paged layers that one device cache read covers, this one first
+        dev_cache *          dev      = nullptr; // the device cache that its reads fill
     };
 
     llama_kv_pager_geometry geo;
@@ -55,18 +70,11 @@ struct llama_kv_pager {
         ~timer() { total += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
     };
 
-    // device cache: slot s holds the rows [s*block_cells, (s + 1)*block_cells) of dev_k and dev_v
     uint32_t                dev_slots = 0; // from LLAMA_KV_PAGER_VRAM_SLOTS
     int64_t                 dev_tail  = 0; // rows after the slots, for rows that are not in a block
-    ggml_context_ptr        dev_ctx;
-    ggml_backend_buffer_ptr dev_buf;
-    ggml_tensor *           dev_k = nullptr;
-    ggml_tensor *           dev_v = nullptr;
-    std::vector<uint64_t>   dev_id;    // the block in each slot, UINT64_MAX for none
-    std::vector<uint64_t>   dev_stamp; // the read that last used the slot
-    std::vector<uint8_t>    dev_ref;   // used since the eviction hand last passed
-    std::unordered_map<uint64_t, uint32_t> dev_map;
-    uint32_t                dev_hand   = 0;
+    // one per device that holds paged layers, each of dev_slots blocks
+    std::vector<std::unique_ptr<dev_cache>> devs;
+    bool                    dev_failed = false;
     uint64_t                dev_op     = 0;
     uint64_t                dev_hits   = 0;
     uint64_t                dev_misses = 0;
@@ -91,7 +99,7 @@ struct llama_kv_pager {
                     ", written = %" PRIu64 ", rows verified = %" PRIu64 "\n",
                     n_get, st.hits, st.misses, st.evictions, st.writes, n_verified);
             fprintf(stderr, "llama_kv_pager: time storing = %.2f s, reading = %.2f s\n", t_put, t_get);
-            if (dev_k != nullptr) {
+            if (!devs.empty()) {
                 fprintf(stderr, "llama_kv_pager: device cache hits = %" PRIu64 ", misses = %" PRIu64 "\n", dev_hits, dev_misses);
             }
         }
@@ -277,10 +285,12 @@ static void pager_op_put(ggml_tensor * dst, int ith, int nth, void * userdata) {
             p.ptrs.push_back(block);
 
             // the device cache may hold what this block was before
-            const auto dev = p.dev_map.find(p.ids.back());
-            if (dev != p.dev_map.end()) {
-                p.dev_id[dev->second] = UINT64_MAX;
-                p.dev_map.erase(dev);
+            for (auto & d : p.devs) {
+                const auto dev = d->map.find(p.ids.back());
+                if (dev != d->map.end()) {
+                    d->id[dev->second] = UINT64_MAX;
+                    d->map.erase(dev);
+                }
             }
         }
         if (p.ids.empty()) {
@@ -504,56 +514,68 @@ ggml_tensor * llama_kv_pager_build_rows(
     return ggml_custom_4d(ctx, GGML_TYPE_I32, live->ne[0], n_tokens, 1, 1, args, tail_idx != nullptr ? 3 : 2, pager_op_rows, 1, &pager->layers[il]);
 }
 
-static bool pager_dev_init(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail) {
+static llama_kv_pager::dev_cache * pager_dev_init(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail) {
     if (pager->dev_slots == 0) {
-        return false;
+        return nullptr;
     }
-    if (pager->dev_k != nullptr) {
-        return ggml_backend_buffer_get_type(pager->dev_buf.get()) == buft && n_tail <= pager->dev_tail;
+    for (auto & d : pager->devs) {
+        if (d->buft == buft) {
+            return n_tail <= pager->dev_tail ? d.get() : nullptr;
+        }
     }
-    if (pager->dev_ctx != nullptr) {
-        return false; // failed before
+    if (pager->dev_failed || (!pager->devs.empty() && n_tail > pager->dev_tail)) {
+        return nullptr;
+    }
+    // the caches of all devices have the same rows, so that one row list suits any of them
+    if (!pager->devs.empty()) {
+        n_tail = pager->dev_tail;
     }
 
+    auto d = std::make_unique<llama_kv_pager::dev_cache>();
     ggml_init_params params = { 2*ggml_tensor_overhead(), nullptr, true };
-    pager->dev_ctx.reset(ggml_init(params));
+    d->buft = buft;
+    d->ctx.reset(ggml_init(params));
     const int64_t n_rows = (int64_t) pager->dev_slots*pager->geo.block_cells + n_tail;
     if (n_rows > (1 << 24)) {
         // graphs compute its row numbers in F32
         LLAMA_LOG_ERROR("%s: LLAMA_KV_PAGER_VRAM_SLOTS=%u is more than %d blocks of %u cells, using the host cache alone\n", __func__,
                 pager->dev_slots, (int) (((1 << 24) - n_tail)/pager->geo.block_cells), pager->geo.block_cells);
-        return false;
+        pager->dev_failed = true;
+        return nullptr;
     }
-    ggml_tensor * k = ggml_new_tensor_2d(pager->dev_ctx.get(), GGML_TYPE_F16, pager->geo.row_elems, n_rows);
-    ggml_tensor * v = ggml_new_tensor_2d(pager->dev_ctx.get(), GGML_TYPE_F16, pager->geo.row_elems, n_rows);
-    ggml_set_name(k, "kv_pager_dev_k");
-    ggml_set_name(v, "kv_pager_dev_v");
-    pager->dev_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(pager->dev_ctx.get(), buft));
-    if (pager->dev_buf == nullptr) {
-        LLAMA_LOG_ERROR("%s: cannot allocate a device cache of %u blocks, using the host cache alone\n", __func__, pager->dev_slots);
-        return false;
+    d->k = ggml_new_tensor_2d(d->ctx.get(), GGML_TYPE_F16, pager->geo.row_elems, n_rows);
+    d->v = ggml_new_tensor_2d(d->ctx.get(), GGML_TYPE_F16, pager->geo.row_elems, n_rows);
+    ggml_set_name(d->k, "kv_pager_dev_k");
+    ggml_set_name(d->v, "kv_pager_dev_v");
+    d->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(d->ctx.get(), buft));
+    if (d->buf == nullptr) {
+        LLAMA_LOG_ERROR("%s: cannot allocate a device cache of %u blocks in %s, using the host cache alone\n", __func__,
+                pager->dev_slots, ggml_backend_buft_name(buft));
+        pager->dev_failed = true;
+        return nullptr;
     }
     // padding reads row 0 under a -inf mask, so it has to hold finite values
-    ggml_backend_buffer_clear(pager->dev_buf.get(), 0);
+    ggml_backend_buffer_clear(d->buf.get(), 0);
 
-    pager->dev_k    = k;
-    pager->dev_v    = v;
     pager->dev_tail = n_tail;
-    pager->dev_id.assign(pager->dev_slots, UINT64_MAX);
-    pager->dev_stamp.assign(pager->dev_slots, 0);
-    pager->dev_ref.assign(pager->dev_slots, 0);
+    d->id.assign(pager->dev_slots, UINT64_MAX);
+    d->stamp.assign(pager->dev_slots, 0);
+    d->ref.assign(pager->dev_slots, 0);
 
     LLAMA_LOG_INFO("%s: device cache = %u blocks in %s (%.1f MiB)\n", __func__, pager->dev_slots, ggml_backend_buft_name(buft),
-            ggml_backend_buffer_get_size(pager->dev_buf.get())/1024.0/1024.0);
-    return true;
+            ggml_backend_buffer_get_size(d->buf.get())/1024.0/1024.0);
+    pager->devs.push_back(std::move(d));
+    return pager->devs.back().get();
 }
 
 ggml_tensor * llama_kv_pager_dev_k(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail) {
-    return pager_dev_init(pager, buft, n_tail) ? pager->dev_k : nullptr;
+    auto * d = pager_dev_init(pager, buft, n_tail);
+    return d != nullptr ? d->k : nullptr;
 }
 
 ggml_tensor * llama_kv_pager_dev_v(llama_kv_pager * pager, ggml_backend_buffer_type_t buft, int64_t n_tail) {
-    return pager_dev_init(pager, buft, n_tail) ? pager->dev_v : nullptr;
+    auto * d = pager_dev_init(pager, buft, n_tail);
+    return d != nullptr ? d->v : nullptr;
 }
 
 int64_t llama_kv_pager_dev_tail_first(const llama_kv_pager * pager) {
@@ -561,7 +583,7 @@ int64_t llama_kv_pager_dev_tail_first(const llama_kv_pager * pager) {
 }
 
 uint32_t llama_kv_pager_dev_slots(const llama_kv_pager * pager) {
-    return pager->dev_k != nullptr ? pager->dev_slots : 0;
+    return !pager->devs.empty() ? pager->dev_slots : 0;
 }
 
 // src: first, live, after or first, [verify_k, verify_v]
@@ -573,6 +595,7 @@ static void pager_op_slots_dev(ggml_tensor * dst, int ith, int nth, void * userd
 
     auto * layer = (llama_kv_pager::layer *) userdata;
     auto & p = *layer->pager;
+    auto & d = *layer->dev;
     llama_kv_pager::timer timer{p.t_get};
 
     const int32_t * first = (const int32_t *) dst->src[0]->data;
@@ -617,11 +640,11 @@ static void pager_op_slots_dev(ggml_tensor * dst, int ith, int nth, void * userd
     const uint64_t op = ++p.dev_op;
     p.dev_place.assign(n_blocks, UINT32_MAX);
     for (size_t i = 0; i < n_blocks; ++i) {
-        const auto found = p.dev_map.find(p.ids[i]);
-        if (found != p.dev_map.end()) {
+        const auto found = d.map.find(p.ids[i]);
+        if (found != d.map.end()) {
             p.dev_place[i] = found->second;
-            p.dev_stamp[found->second] = op;
-            p.dev_ref[found->second]   = 1;
+            d.stamp[found->second] = op;
+            d.ref[found->second]   = 1;
             ++p.dev_hits;
         }
     }
@@ -644,27 +667,27 @@ static void pager_op_slots_dev(ggml_tensor * dst, int ith, int nth, void * userd
         for (size_t j = 0; j < miss_ids.size(); ++j) {
             uint32_t slot;
             for (;;) {
-                slot = p.dev_hand;
-                p.dev_hand = (p.dev_hand + 1) % p.dev_slots;
-                if (p.dev_stamp[slot] == op) {
+                slot = d.hand;
+                d.hand = (d.hand + 1) % p.dev_slots;
+                if (d.stamp[slot] == op) {
                     continue;
                 }
-                if (p.dev_id[slot] != UINT64_MAX && p.dev_ref[slot]) {
-                    p.dev_ref[slot] = 0;
+                if (d.id[slot] != UINT64_MAX && d.ref[slot]) {
+                    d.ref[slot] = 0;
                     continue;
                 }
                 break;
             }
-            if (p.dev_id[slot] != UINT64_MAX) {
-                p.dev_map.erase(p.dev_id[slot]);
+            if (d.id[slot] != UINT64_MAX) {
+                d.map.erase(d.id[slot]);
             }
-            p.dev_id[slot]    = miss_ids[j];
-            p.dev_stamp[slot] = op;
-            p.dev_ref[slot]   = 1;
-            p.dev_map[miss_ids[j]] = slot;
+            d.id[slot]    = miss_ids[j];
+            d.stamp[slot] = op;
+            d.ref[slot]   = 1;
+            d.map[miss_ids[j]] = slot;
             p.dev_place[miss_at[j]] = slot;
-            ggml_backend_tensor_set(p.dev_k, p.ptrs[j],        (size_t) slot*half, half);
-            ggml_backend_tensor_set(p.dev_v, p.ptrs[j] + half, (size_t) slot*half, half);
+            ggml_backend_tensor_set(d.k, p.ptrs[j],        (size_t) slot*half, half);
+            ggml_backend_tensor_set(d.v, p.ptrs[j] + half, (size_t) slot*half, half);
             ++p.dev_misses;
         }
         miss_ids.clear();
@@ -692,8 +715,8 @@ static void pager_op_slots_dev(ggml_tensor * dst, int ith, int nth, void * userd
     p.row.resize(re);
     p.staging.resize(2*half);
     for (size_t i = 0; i < n_blocks; ++i) {
-        ggml_backend_tensor_get(p.dev_k, p.staging.data(),        (size_t) p.dev_place[i]*half, half);
-        ggml_backend_tensor_get(p.dev_v, p.staging.data() + half, (size_t) p.dev_place[i]*half, half);
+        ggml_backend_tensor_get(d.k, p.staging.data(),        (size_t) p.dev_place[i]*half, half);
+        ggml_backend_tensor_get(d.v, p.staging.data() + half, (size_t) p.dev_place[i]*half, half);
         for (int64_t k = 0; k < bc; ++k) {
             const size_t src = (size_t) p.entries[i]*bc + k;
             ggml_fp32_to_fp16_row(vk + src*re, p.row.data(), re);
@@ -712,6 +735,7 @@ static void pager_op_slots_dev(ggml_tensor * dst, int ith, int nth, void * userd
 ggml_tensor * llama_kv_pager_build_slots_dev(
         ggml_context   * ctx,
         llama_kv_pager * pager,
+        ggml_tensor    * dev_k,
         ggml_tensor    * first,
         ggml_tensor    * live,
         ggml_tensor    * after,
@@ -719,7 +743,16 @@ ggml_tensor * llama_kv_pager_build_slots_dev(
         ggml_tensor    * verify_v,
         int              il,
         int              n_il) {
-    GGML_ASSERT(pager->dev_k != nullptr);
+    llama_kv_pager::dev_cache * dev = nullptr;
+    for (auto & d : pager->devs) {
+        if (d->k == dev_k) {
+            dev = d.get();
+        }
+    }
+    GGML_ASSERT(dev != nullptr);
+    for (int i = 0; i < n_il; ++i) {
+        pager->layers[il + i].dev = dev;
+    }
     GGML_ASSERT(n_il >= 1 && il + n_il <= (int) pager->layers.size() && first->ne[1] % n_il == 0);
     pager->layers[il].n_il = (uint32_t) n_il;
     GGML_ASSERT(first->type == GGML_TYPE_I32 && live->type == GGML_TYPE_F32);
@@ -783,7 +816,7 @@ uint32_t llama_kv_pager_dev_slots(const llama_kv_pager *) {
     return 0;
 }
 
-ggml_tensor * llama_kv_pager_build_slots_dev(ggml_context *, llama_kv_pager *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
+ggml_tensor * llama_kv_pager_build_slots_dev(ggml_context *, llama_kv_pager *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
         ggml_tensor *, ggml_tensor *, int, int) {
     return nullptr;
 }
