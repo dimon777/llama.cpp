@@ -198,8 +198,26 @@ static std::unique_ptr<llama_kv_pager> pager_create(const llama_kv_pager_geometr
         return nullptr;
     }
 
+    // a device cache that holds fewer blocks than one read can pick sends that read through the host cache, and
+    // one that holds fewer than a token reads in the layers of its device fetches them again for every token
     const char * dev_env = std::getenv("LLAMA_KV_PAGER_VRAM_SLOTS");
-    pager->dev_slots = dev_env != nullptr ? (uint32_t) std::strtoul(dev_env, nullptr, 10) : 0;
+    if (dev_env != nullptr && *dev_env != '\0') {
+        pager->dev_slots = (uint32_t) std::strtoul(dev_env, nullptr, 10);
+        if (pager->dev_slots > 0 && pager->dev_slots < geo.dev_blocks) {
+            LLAMA_LOG_WARN("%s: LLAMA_KV_PAGER_VRAM_SLOTS=%u is too low for this model and context size, which need %u blocks. "
+                    "A prompt batch that may pick more blocks than the cache holds reads through the slower host cache, and a cache "
+                    "smaller than one token's blocks is refilled for every token. Set it to %u or leave it unset\n",
+                    __func__, pager->dev_slots, geo.dev_blocks, geo.dev_blocks);
+        }
+    } else {
+        // what the graph asks for is the least that works. more blocks stay cached between the layers of a device
+        // and between batches with a few more
+        pager->dev_slots = geo.dev_blocks > 0 ? std::max<uint32_t>(geo.dev_blocks, 4096) : 0;
+        if (pager->dev_slots > 0) {
+            LLAMA_LOG_INFO("%s: LLAMA_KV_PAGER_VRAM_SLOTS is not set, using %u blocks per device (%.1f MiB) for this model and "
+                    "context size\n", __func__, pager->dev_slots, pager->dev_slots*(double) pager->block_bytes/1024.0/1024.0);
+        }
+    }
 
     pager->layers.resize(geo.n_layer);
     for (uint32_t il = 0; il < geo.n_layer; ++il) {
@@ -556,7 +574,8 @@ static llama_kv_pager::dev_cache * pager_dev_init(llama_kv_pager * pager, ggml_b
     ggml_set_name(d->v, "kv_pager_dev_v");
     d->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(d->ctx.get(), buft));
     if (d->buf == nullptr) {
-        LLAMA_LOG_ERROR("%s: cannot allocate a device cache of %u blocks in %s, using the host cache alone\n", __func__,
+        LLAMA_LOG_ERROR("%s: cannot allocate a device cache of %u blocks in %s, using the host cache alone. "
+                "A lower LLAMA_KV_PAGER_VRAM_SLOTS may fit\n", __func__,
                 pager->dev_slots, ggml_backend_buft_name(buft));
         pager->dev_failed = true;
         return nullptr;

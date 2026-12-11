@@ -23,7 +23,10 @@
 //   LLAMA_KV_PAGER_VRAM_SLOTS=N  blocks of a second cache in the memory of the device that runs attention, in front
 //                             of the first. attention reads its rows in place, so a block found there is not
 //                             copied anywhere. a batch that may pick more blocks than it holds uses the first
-//                             cache alone
+//                             cache alone. unset takes what the model's graph asks for, where it does: the
+//                             most blocks that one read can pick at the context size, and at least what one
+//                             token reads in the paged layers of a device, and no fewer than 4096. a value
+//                             below what the graph asks for is warned about. 0 turns the second cache off
 //   LLAMA_KV_PAGER_DIRECT=1   file store bypasses the page cache
 //   LLAMA_KV_PAGER_THREADS=N  threads that read and write the file store at once (default 16)
 //   LLAMA_KV_PAGER_VERIFY=1   compare the paged rows with the K/V cache tensor, for decoding without a window
@@ -36,6 +39,10 @@ struct llama_kv_pager_geometry {
     uint32_t block_cells; // cells per block
     uint32_t row_elems;   // F16 elements of one cell's K row, V rows have the same size
     uint32_t n_layer;     // layers that are paged, the il of the calls below counts them
+    // blocks that a device cache has to hold, 0 when the graph does not say: the most that one read can pick at
+    // the size of the context, and what one token reads in all the paged layers of a device. it sizes the device
+    // cache when LLAMA_KV_PAGER_VRAM_SLOTS is not set and is not compared between graphs
+    uint32_t dev_blocks = 0;
 };
 
 // whether LLAMA_KV_PAGER asks for a pager in this build

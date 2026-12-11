@@ -3,6 +3,7 @@
 #include "llama-kv-pager.h"
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <vector>
 #include <cstdint>
 
@@ -119,10 +120,27 @@ public:
             const int64_t n_tokens = ubatch->n_tokens;
             const int64_t nblk     = bias->ne[0];
             std::vector<float> data((size_t) nblk * n_tokens, 0.0f);
+            // without pos_mask the bias also hides the blocks that a token sees no position of: the later ones
+            // and the empty ones. a token's own block needs no mask per position, as it is forced below
+            if (sel_blk) {
+                const std::vector<int32_t> map = mctx->get_pos_cells(ubatch, nblk*blk);
+                std::vector<bool> any(nblk, false);
+                for (int64_t p = 0; p < nblk*blk; ++p) {
+                    any[p/blk] = any[p/blk] || map[p] >= 0;
+                }
+                for (int64_t i = 0; i < n_tokens; ++i) {
+                    const int64_t L = ubatch->pos[i] / blk;
+                    for (int64_t b = 0; b < nblk; ++b) {
+                        if (b > L || !any[b]) {
+                            data[(size_t) i * nblk + b] = -INFINITY;
+                        }
+                    }
+                }
+            }
             for (int64_t i = 0; i < n_tokens; ++i) {
                 const int64_t L = ubatch->pos[i] / blk;
                 for (int l = 0; l < local && L - l >= 0; ++l) {
-                    if (L - l < nblk) {
+                    if (L - l < nblk && data[(size_t) i * nblk + (L - l)] == 0.0f) {
                         data[(size_t) i * nblk + (L - l)] = 1e30f;
                     }
                 }
@@ -364,14 +382,19 @@ public:
         res &= bias->ne[0] * blk == n_ps;
         res &= bias->ne[1]       == params.ubatch.n_tokens;
 
-        res &= pos_mask->ne[0] == n_ps;
-        res &= pos_mask->ne[1] == params.ubatch.n_tokens;
-
         res &= pos_slot_i->ne[0] == n_ps;
         res &= pos_slot_i->ne[1] == ns;
 
         // a paged batch translates its picks to cells as decode does
         const bool paged = paging && ns == 1 && (page_ring_idxs || page_ready(mctx_new, &params.ubatch, blk, n_ps));
+
+        // and selects without pos_mask, which only a comparison then needs
+        res &= sel_blk == (paged && !decode && sel_blk_ok);
+        res &= (pos_mask != nullptr) == (!sel_blk || page_verify);
+        if (pos_mask) {
+            res &= pos_mask->ne[0] == n_ps;
+            res &= pos_mask->ne[1] == params.ubatch.n_tokens;
+        }
 
         res &= (decode || paged) == (pos_slot_f != nullptr);
         res &= (decode || paged) == (cell_blk == nullptr);
@@ -401,7 +424,7 @@ public:
     }
 
     ggml_tensor * bias       = nullptr; // F32 [nblk, n_tokens] local-force bias (position blocks)
-    ggml_tensor * pos_mask   = nullptr; // F32 [n_ps, n_tokens] 0/-inf visibility, by position
+    ggml_tensor * pos_mask   = nullptr; // F32 [n_ps, n_tokens] 0/-inf visibility, by position. not with sel_blk
     ggml_tensor * pos_slot_i = nullptr; // I32 [n_ps, ns]       pos -> cell (get_rows index)
     ggml_tensor * pos_slot_f = nullptr; // F32 [n_ps, ns]       pos -> cell (gatherable values, decode and paged)
     ggml_tensor * cell_blk   = nullptr; // I32 [n_kv, ns]       cell -> position block (batch that is not paged)
@@ -418,12 +441,25 @@ public:
     int64_t       page_dev_tail    = 0;       // the device cache row of the first tail row
     int  hkv    = 0;
     bool paging = false; // the graph has a K/V pager
+    // a paged batch selects its blocks without pos_mask, whose size is the context times the ubatch: bias hides
+    // the blocks a token cannot see. only where a token's own block is forced and the model has no sliding
+    // window attention, which hides positions inside a block
+    bool sel_blk     = false;
+    bool sel_blk_ok  = false;
+    bool page_verify = false; // LLAMA_KV_PAGER_VERIFY compares with pos_mask
 
     const llama_kv_cache_msa_context * mctx;
 
     int blk;
     int local;
 };
+
+// a paged batch scores the positions for at most this many tokens at a time, in at most this many parts
+static const int64_t MSA_SEL_TOKENS = 128;
+static const int64_t MSA_SEL_PARTS  = 16;
+// a paged batch attends with at most this many columns times query heads in one call: half of what a kernel
+// launch can take, which is the 512 tokens of the default ubatch for 4 head groups of 16 heads
+static const int64_t MSA_ATTN_SLICES = 32768;
 
 // LLAMA_KV_PAGER_VERIFY: the positions that a paged ubatch attends to must be the ones that the K/V cache path
 // would: the visible positions of the picked blocks
@@ -595,9 +631,6 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
         inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nblk, n_tokens);  // stream-grouped tokens
         ggml_set_input(inp->bias);
 
-        inp->pos_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ps, n_tokens);
-        ggml_set_input(inp->pos_mask);
-
         inp->pos_slot_i = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_ps, ns);
         ggml_set_input(inp->pos_slot_i);
 
@@ -620,7 +653,22 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                 const ggml_tensor * v = mctx_msa->get_base()->get_v(ctx0, il_first);
                 if (k->ne[3] == 1 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && k->ne[0] == v->ne[0]) {
                     page_hkv = k->ne[1];
-                    pager    = llama_kv_pager_get({(uint32_t) blk, (uint32_t) k->ne[0], n_sparse*(uint32_t) page_hkv});
+                    // what a device cache has to hold. one read serves the head groups of a layer: its tokens pick
+                    // topk_blocks each, and together no more than the blocks of the context. and a token reads its
+                    // picks in every sparse layer of a device, which a smaller cache would fetch again for each token
+                    const int64_t nblk_ctx    = (GGML_PAD((int64_t) cparams.n_ctx, 256) + blk - 1)/blk;
+                    const int64_t n_pick_tok  = std::min<int64_t>(mm.msa_p.topk_blocks, nblk_ctx)*page_hkv;
+                    const int64_t read_blocks = std::min<int64_t>((int64_t) mm.msa_p.topk_blocks*cparams.n_ubatch, nblk_ctx)*page_hkv;
+                    std::map<ggml_backend_buffer_type_t, int64_t> n_dev_layers;
+                    int64_t n_dev_max = 0;
+                    for (int il = 0; il < n_layer; ++il) {
+                        if (hparams.is_indexer_full(il)) {
+                            const ggml_tensor * kl = mctx_msa->get_base()->get_k(ctx0, il);
+                            n_dev_max = std::max(n_dev_max, ++n_dev_layers[ggml_backend_buffer_get_type(kl->view_src->buffer)]);
+                        }
+                    }
+                    const int64_t dev_blocks = std::max(read_blocks, n_pick_tok*n_dev_max);
+                    pager    = llama_kv_pager_get({(uint32_t) blk, (uint32_t) k->ne[0], n_sparse*(uint32_t) page_hkv, (uint32_t) dev_blocks});
                 }
                 // attention can read the pager's device cache in place: one cache for each device with sparse layers
                 if (pager) {
@@ -642,6 +690,14 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
             GGML_ABORT("LLAMA_KV_PAGER_WINDOW is set, but the K/V pager did not start: see the error above, or unset the window");
         }
         msa_paged = pager && (n_ring > 0 || llm_graph_input_msa::page_ready(mctx_msa, &ubatch, blk, n_ps));
+
+        inp->sel_blk_ok  = mm.msa_p.local >= 1 && hparams.swa_type == LLAMA_SWA_TYPE_NONE;
+        inp->sel_blk     = msa_paged && !msa_decode && inp->sel_blk_ok;
+        inp->page_verify = pager && llama_kv_pager_verify(pager);
+        if (!inp->sel_blk || inp->page_verify) {
+            inp->pos_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ps, n_tokens);
+            ggml_set_input(inp->pos_mask);
+        }
 
         if (msa_decode || msa_paged) {
             inp->pos_slot_f = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ps, ns);
@@ -900,8 +956,20 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
                         // the query heads of a group are adjacent, so a column is the Gp heads of one group and token
                         ggml_tensor * q = ggml_reshape_3d(ctx0, ggml_is_contiguous(Qcur) ? Qcur : ggml_cont(ctx0, Qcur), D, Gp, C);
-                        ggml_tensor * o = build_attn_mha(q, k_sel, v_sel, mask, rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
-                        return ggml_reshape_2d(ctx0, ggml_is_contiguous(o) ? o : ggml_cont(ctx0, o), D*Gp*Hd, T);
+                        // a kernel launch takes at most 65535 slices, and the vector kernel makes one per column and
+                        // query head: a large ubatch attends in several calls
+                        const int64_t n_cols = std::max<int64_t>(1, MSA_ATTN_SLICES/Gp/Hd)*Hd;
+                        ggml_tensor * out = nullptr;
+                        for (int64_t c0 = 0; c0 < C; c0 += n_cols) {
+                            const int64_t n = std::min(n_cols, C - c0);
+                            ggml_tensor * q_p    = n == C ? q    : ggml_view_3d(ctx0, q, D, Gp, n, q->nb[1], q->nb[2], c0*q->nb[2]);
+                            ggml_tensor * mask_p = n == C ? mask : ggml_view_4d(ctx0, mask, n_all, 1, 1, n, mask->nb[1], mask->nb[2], mask->nb[3], c0*mask->nb[3]);
+                            ggml_tensor * rows_p = n == C ? rows : ggml_view_2d(ctx0, rows, n_all, n, rows->nb[1], c0*rows->nb[1]);
+                            ggml_tensor * o = build_attn_mha(q_p, k_sel, v_sel, mask_p, rows_p, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+                            o   = ggml_reshape_2d(ctx0, ggml_is_contiguous(o) ? o : ggml_cont(ctx0, o), D*Gp, n);
+                            out = out ? ggml_concat(ctx0, out, o, 1) : o;
+                        }
+                        return ggml_reshape_2d(ctx0, out, D*Gp*Hd, T);
                     }
 
                     ggml_tensor * out = nullptr;
@@ -1035,7 +1103,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                                 ik_kv->nb[2], st*ik_kv->nb[3]);
                         ggml_tensor * psl_s = ggml_view_1d(ctx0, msa->pos_slot_i, n_ps,
                                 st*msa->pos_slot_i->nb[1]);
-                        ggml_tensor * pm_s = ggml_view_3d(ctx0, msa->pos_mask, n_ps, 1, n_tps,
+                        ggml_tensor * pm_s = msa->sel_blk ? nullptr : ggml_view_3d(ctx0, msa->pos_mask, n_ps, 1, n_tps,
                                 msa->pos_mask->nb[1], msa->pos_mask->nb[1], st*n_tps*msa->pos_mask->nb[1]);
                         ggml_tensor * bias_s = ggml_view_3d(ctx0, msa->bias, nblk, 1, n_tps,
                                 msa->bias->nb[1], msa->bias->nb[1], st*n_tps*msa->bias->nb[1]);
@@ -1045,21 +1113,38 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                         // block scores: the indexer keys are gathered through the pos -> cell map first
                         // scores are unscaled, only the top-k ordering matters
                         ggml_tensor * ikp = ggml_get_rows(ctx0, ik_s, psl_s);   // [n_idx_dim, n_ps]
-                        ggml_tensor * sc = ggml_mul_mat(ctx0, ikp,
-                                ggml_reshape_2d(ctx0, iq_s, n_idx_dim, Hd*n_tps));
-                        // the reference computes the indexer scores in F32: https://github.com/huggingface/transformers/blob/0f53828e83f2212060233d2ea552cc76617b8712/src/transformers/models/minimax_m3_vl/modeling_minimax_m3_vl.py#L562
-                        ggml_prec_set_acc(sc, GGML_PREC_F32);
-                        sc = ggml_reshape_3d(ctx0, sc, n_ps, Hd, n_tps);
-                        // unmapped positions (holes, padding, empty cells) come out -inf
-                        sc = ggml_add(ctx0, sc, pm_s);
-                        ggml_tensor * bs = ggml_pool_2d(ctx0, sc, GGML_OP_POOL_MAX, blk, 1, blk, 1, 0, 0);
-                        cb(bs, "msa_bs", il);
 
-                        // bias the scores so locally-forced blocks always rank first
-                        ggml_tensor * bsf = ggml_add(ctx0, bs, bias_s);   // [nblk, Hd, n_tps]
-                        cb(bsf, "msa_bsf", il);
+                        // the scores of n tokens from token t0 on take n_ps*Hd*n floats. a paged batch selects for
+                        // a few tokens at a time, so that they do not grow with the ubatch
+                        ggml_tensor * idx = nullptr;   // [K, Hd, n_tps] i32
+                        const int64_t n_sel = msa_paged ? std::max<int64_t>(MSA_SEL_TOKENS, (n_tps + MSA_SEL_PARTS - 1)/MSA_SEL_PARTS) : n_tps;
+                        for (int64_t t0 = 0; t0 < n_tps; t0 += n_sel) {
+                            const int64_t n = std::min(n_sel, n_tps - t0);
+                            ggml_tensor * iq_c   = n == n_tps ? iq_s   : ggml_view_3d(ctx0, iq_s, n_idx_dim, Hd, n,
+                                    iq_s->nb[1], iq_s->nb[2], t0*iq_s->nb[2]);
+                            ggml_tensor * bias_c = n == n_tps ? bias_s : ggml_view_3d(ctx0, bias_s, nblk, 1, n,
+                                    bias_s->nb[1], bias_s->nb[2], t0*bias_s->nb[2]);
 
-                        ggml_tensor * idx = ggml_top_k(ctx0, bsf, K);   // [K, Hd, n_tps] i32
+                            ggml_tensor * sc = ggml_mul_mat(ctx0, ikp,
+                                    ggml_reshape_2d(ctx0, iq_c, n_idx_dim, Hd*n));
+                            // the reference computes the indexer scores in F32: https://github.com/huggingface/transformers/blob/0f53828e83f2212060233d2ea552cc76617b8712/src/transformers/models/minimax_m3_vl/modeling_minimax_m3_vl.py#L562
+                            ggml_prec_set_acc(sc, GGML_PREC_F32);
+                            sc = ggml_reshape_3d(ctx0, sc, n_ps, Hd, n);
+                            // unmapped positions (holes, padding, empty cells) come out -inf
+                            if (pm_s) {
+                                sc = ggml_add(ctx0, sc, n == n_tps ? pm_s : ggml_view_3d(ctx0, pm_s, n_ps, 1, n,
+                                            pm_s->nb[1], pm_s->nb[2], t0*pm_s->nb[2]));
+                            }
+                            ggml_tensor * bs = ggml_pool_2d(ctx0, sc, GGML_OP_POOL_MAX, blk, 1, blk, 1, 0, 0);
+                            cb(bs, "msa_bs", il);
+
+                            // bias the scores so locally-forced blocks always rank first
+                            ggml_tensor * bsf = ggml_add(ctx0, bs, bias_c);   // [nblk, Hd, n]
+                            cb(bsf, "msa_bsf", il);
+
+                            ggml_tensor * idx_c = ggml_top_k(ctx0, bsf, K);   // [K, Hd, n] i32
+                            idx = idx ? ggml_concat(ctx0, idx, idx_c, 2) : idx_c;
+                        }
 
                         if (msa_paged) {
                             outs[st] = attn_paged(idx);
