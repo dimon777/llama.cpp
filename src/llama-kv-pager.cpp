@@ -16,6 +16,7 @@ namespace ssd_io = mflashkv::cuda_local;
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -109,8 +110,22 @@ struct llama_kv_pager {
         }
     }
 
-    uint64_t block_id(int32_t first_cell, uint32_t il) const {
-        return (uint64_t) first_cell*geo.n_layer + il;
+    // a block's number in the store. the first cells of blocks are block_cells apart, so numbering by the cell
+    // would use one number in block_cells and fill the numbers of an SSD long before its space. blocks are
+    // numbered in the order of their first use instead, and a cell that starts a block again keeps its number
+    std::vector<uint32_t> cell_block; // by first cell, UINT32_MAX before the first use
+    uint32_t              n_cell_blocks = 0;
+
+    uint64_t block_id(int32_t first_cell, uint32_t il) {
+        GGML_ASSERT(first_cell >= 0);
+        if ((size_t) first_cell >= cell_block.size()) {
+            cell_block.resize((size_t) first_cell + 1, UINT32_MAX);
+        }
+        uint32_t & block = cell_block[first_cell];
+        if (block == UINT32_MAX) {
+            block = n_cell_blocks++;
+        }
+        return (uint64_t) block*geo.n_layer + il;
     }
 };
 
@@ -181,7 +196,8 @@ static std::unique_ptr<llama_kv_pager> pager_create(const llama_kv_pager_geometr
             LLAMA_LOG_ERROR("%s: cannot open %zu SSDs through /dev/mflashkv_target: %s\n", __func__, controllers.size(), std::strerror(-rc));
             return nullptr;
         }
-        LLAMA_LOG_INFO("%s: %zu SSDs, room for %" PRIu64 " blocks\n", __func__, controllers.size(), ssd->blocks());
+        LLAMA_LOG_INFO("%s: %zu SSDs, room for %" PRIu64 " blocks, which is %" PRIu64 " cells of context\n", __func__, controllers.size(),
+                ssd->blocks(), ssd->blocks()/geo.n_layer*geo.block_cells);
         pager->store = std::move(ssd);
 #endif
     } else {
@@ -322,6 +338,10 @@ static void pager_op_put(ggml_tensor * dst, int ith, int nth, void * userdata) {
             continue;
         }
         const int rc = p.cache->put(p.ids.data(), p.ptrs.data(), (uint32_t) p.ids.size());
+        if (rc == -ENOSPC) {
+            GGML_ABORT("llama_kv_pager: the store is full: the context has %u blocks in each of %u layers, of %u bytes each",
+                    p.n_cell_blocks, p.geo.n_layer, p.block_bytes);
+        }
         if (rc != 0) {
             GGML_ABORT("llama_kv_pager: cannot store %zu blocks of layer %u: %s", p.ids.size(), layer->il, std::strerror(-rc));
         }
