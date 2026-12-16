@@ -66,7 +66,9 @@ llama_kv_pager * llama_kv_pager_get(const llama_kv_pager_geometry & geo);
 
 bool llama_kv_pager_verify(const llama_kv_pager * pager);
 
-// store the blocks listed in cells, I32 [block_cells*n], from their rows, F32 [row_elems, block_cells*n]
+// store the blocks listed in cells, I32 [block_cells*n], from their rows, F16 or F32 [row_elems, block_cells*n*n_il]
+// one call can cover n_il paged layers that share their cells, such as the head groups of a layer: the rows of
+// layer il + i follow those of layer il + i - 1. F16 rows are stored as they are
 // an entry that repeats one cell is padding and is skipped
 // returns a tensor that later reads take as an input, to run after this write
 ggml_tensor * llama_kv_pager_build_put(
@@ -75,7 +77,8 @@ ggml_tensor * llama_kv_pager_build_put(
         ggml_tensor    * k_rows,
         ggml_tensor    * v_rows,
         ggml_tensor    * cells,
-        int              il);
+        int              il,
+        int              n_il = 1);
 
 // reads the blocks that the tokens of a ubatch picked, each block once
 // cells:  I32 [block_cells*n_picks, n_tokens], the member cells of each token's picks
