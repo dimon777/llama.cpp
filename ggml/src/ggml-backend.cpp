@@ -2319,16 +2319,30 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+        // without pipeline parallelism the inputs in host memory go first: the wait for their copies below would
+        // otherwise also wait for an input that another device is still computing, and with it for that device
+        const bool host_first = sched->events[split_backend_id][sched->cur_copy] == NULL && sched->fast_async_host_input[split_backend_id];
         bool host_read_pending = false;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id];
-            if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+        for (int pass = host_first ? 0 : 1; pass < 2; pass++) {
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    continue;
+                }
+                if (host_first) {
+                    ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+                    const bool on_host = ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+                    if (on_host != (pass == 0)) {
+                        continue;
+                    }
+                }
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
             }
-        }
-        // the host data of async copies can be overwritten by later splits or by the user after this function returns
-        if (host_read_pending) {
-            ggml_backend_synchronize(split_backend);
+            // the host data of async copies can be overwritten by later splits or by the user after this function returns
+            if (host_read_pending) {
+                ggml_backend_synchronize(split_backend);
+                host_read_pending = false;
+            }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads

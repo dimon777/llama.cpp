@@ -268,6 +268,11 @@ bool llama_kv_pager_enabled() {
     return mode != nullptr && *mode != '\0';
 }
 
+bool llama_kv_pager_pipeline() {
+    const char * pipeline = std::getenv("LLAMA_KV_PAGER_PIPELINE");
+    return pipeline != nullptr && std::atoi(pipeline) != 0;
+}
+
 uint32_t llama_kv_pager_window(uint32_t n_min) {
     const char * window = std::getenv("LLAMA_KV_PAGER_WINDOW");
     if (!llama_kv_pager_enabled() || window == nullptr) {
@@ -937,6 +942,10 @@ void llama_kv_pager_dev_resident(
 #else // LLAMA_KV_PAGER
 
 bool llama_kv_pager_enabled() {
+    return false;
+}
+
+bool llama_kv_pager_pipeline() {
     return false;
 }
 

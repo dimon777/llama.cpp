@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-pager.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -565,7 +566,10 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_size == 0; // not supported by the MoE cache
+            cparams.moe_cache_size == 0 && // not supported by the MoE cache
+            // a paged batch stops for the host in every paged layer, so no device runs ahead. and the scheduler
+            // then keeps every tensor that crosses between host and device four times and reuses none of them
+            !(llama_kv_pager_enabled() && !llama_kv_pager_pipeline());
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {

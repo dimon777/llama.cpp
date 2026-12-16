@@ -770,6 +770,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
+        // with AMD WMMA the MMA kernel reads kv_rows for a single query per slice. a batch of tokens that each read
+        // their own rows is many such slices, and the vec kernel takes four times as long for those. for a few
+        // slices the two take the same time
+        const bool mma_rows_amd = amd_wmma_available(cc) && mask && Q->ne[1] == 1 && Q->ne[3] >= 64 && logit_softcap == 0.0f &&
+            Q->ne[0] <= 256 && Q->ne[0] != 40 && Q->ne[0] != 72 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+        if (mma_rows_amd) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+
         // without the MMA kernel a single query still reads its rows in place through the vec kernel
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc))) {
             const bool vec_single = mask && n_kv % FATTN_KQ_STRIDE == 0 && Q->ne[1] == 1 && logit_softcap == 0.0f &&

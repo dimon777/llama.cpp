@@ -30,6 +30,10 @@
 //   LLAMA_KV_PAGER_RESIDENT=0 a single token finds its blocks through a host operation in every paged layer, as a
 //                             batch does. by default it needs none while the second cache holds every finished
 //                             block of the paged layers of its device: the blocks of the context times those layers
+//   LLAMA_KV_PAGER_PIPELINE=1 keep pipeline parallelism over several devices. it is off with a pager: the scheduler
+//                             then holds four copies of every tensor that crosses between a device and the host
+//                             and reuses none, which is over 1 GiB of pinned memory for the blocks a batch stores,
+//                             allocated again for most batches. without it a single token takes about 2% longer
 //   LLAMA_KV_PAGER_DIRECT=1   file store bypasses the page cache
 //   LLAMA_KV_PAGER_THREADS=N  threads that read and write the file store at once (default 16)
 //   LLAMA_KV_PAGER_VERIFY=1   compare the paged rows with the K/V cache tensor, for decoding without a window
@@ -50,6 +54,9 @@ struct llama_kv_pager_geometry {
 
 // whether LLAMA_KV_PAGER asks for a pager in this build
 bool llama_kv_pager_enabled();
+
+// whether LLAMA_KV_PAGER_PIPELINE=1 keeps pipeline parallelism with a pager
+bool llama_kv_pager_pipeline();
 
 // rows of the K/V cache tensors asked for by LLAMA_KV_PAGER_WINDOW, at least n_min. 0 keeps a row per cell
 uint32_t llama_kv_pager_window(uint32_t n_min);
