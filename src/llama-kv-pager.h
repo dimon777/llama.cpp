@@ -27,6 +27,9 @@
 //                             most blocks that one read can pick at the context size, and at least what one
 //                             token reads in the paged layers of a device, and no fewer than 4096. a value
 //                             below what the graph asks for is warned about. 0 turns the second cache off
+//   LLAMA_KV_PAGER_RESIDENT=0 a single token finds its blocks through a host operation in every paged layer, as a
+//                             batch does. by default it needs none while the second cache holds every finished
+//                             block of the paged layers of its device: the blocks of the context times those layers
 //   LLAMA_KV_PAGER_DIRECT=1   file store bypasses the page cache
 //   LLAMA_KV_PAGER_THREADS=N  threads that read and write the file store at once (default 16)
 //   LLAMA_KV_PAGER_VERIFY=1   compare the paged rows with the K/V cache tensor, for decoding without a window
@@ -143,3 +146,30 @@ ggml_tensor * llama_kv_pager_build_slots_dev(
         ggml_tensor    * verify_v,
         int              il,
         int              n_il = 1);
+
+// resident blocks
+//
+// The read above stops the device in every layer: the picks go to the host, which answers where their blocks
+// are. A graph whose blocks are all in the device cache before it runs needs no such stop: the host says where
+// every block is in an input of the graph, and the layers look their picks up in it on the device.
+
+// false with LLAMA_KV_PAGER_RESIDENT=0
+bool llama_kv_pager_dev_resident_enabled(const llama_kv_pager * pager);
+
+// starts the resident read of one graph. the calls below that follow it are one read: together they may not ask
+// for more blocks of one device cache than it holds
+void llama_kv_pager_dev_resident_begin(llama_kv_pager * pager);
+
+// brings blocks into the device cache that dev_k belongs to, for the n_il paged layers from il on, and says where
+// they are. call it before the graph runs, not from the graph
+// first: n first cells, the same for every layer. negative for no block
+// rows:  out, [n, n_il]: the device cache row of each block's first cell, its other cells follow. 0 for no block
+// the blocks have to be in the store: a graph that stores a block and reads it takes llama_kv_pager_build_slots_dev
+void llama_kv_pager_dev_resident(
+        llama_kv_pager * pager,
+        ggml_tensor    * dev_k,
+        const int32_t  * first,
+        int64_t          n,
+        int              il,
+        int              n_il,
+        float          * rows);
