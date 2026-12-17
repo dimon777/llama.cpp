@@ -110,7 +110,7 @@ public:
         mctx(mctx), blk(blk), local(local) {}
 
     void set_input(const llama_ubatch * ubatch) override {
-        if (pos_slot_i) { mctx->set_input_pos_slot(pos_slot_i, ubatch); }
+        if (pos_slot_i && !idx_in_place) { mctx->set_input_pos_slot(pos_slot_i, ubatch); }
         if (pos_slot_f) { mctx->set_input_pos_slot(pos_slot_f, ubatch); }
         if (cell_blk)   { mctx->set_input_cell_pos(cell_blk, ubatch, blk); }
         if (pos_mask)   { mctx->set_input_pos_mask(pos_mask, ubatch); }
@@ -403,6 +403,8 @@ public:
         res &= pos_slot_i->ne[0] == n_ps;
         res &= pos_slot_i->ne[1] == ns;
 
+        res &= idx_in_place == (decode && ns == 1 && mctx_new->pos_cells_in_order(&params.ubatch, n_ps));
+
         // a paged batch translates its picks to cells as decode does
         const bool paged = paging && ns == 1 && (page_ring_idxs || page_ready(mctx_new, &params.ubatch, blk, n_ps));
 
@@ -440,7 +442,7 @@ public:
 
     ggml_tensor * bias       = nullptr; // F32 [nblk, n_tokens] local-force bias (position blocks)
     ggml_tensor * pos_mask   = nullptr; // F32 [n_ps, n_tokens] 0/-inf visibility, by position. not with sel_blk
-    ggml_tensor * pos_slot_i = nullptr; // I32 [n_ps, ns]       pos -> cell (get_rows index)
+    ggml_tensor * pos_slot_i = nullptr; // I32 [n_ps, ns]       pos -> cell (get_rows index). not filled with idx_in_place
     ggml_tensor * pos_slot_f = nullptr; // F32 [n_ps, ns]       pos -> cell (gatherable values, decode and paged)
     ggml_tensor * cell_blk   = nullptr; // I32 [n_kv, ns]       cell -> position block (batch that is not paged)
 
@@ -466,6 +468,9 @@ public:
     // window attention, which hides positions inside a block
     bool sel_blk     = false;
     bool sel_blk_ok  = false;
+    // a token of one stream whose cells are in position order scores the indexer keys where they are. the gather
+    // through pos_slot_i would copy the keys of every position, in every sparse layer, for each token
+    bool idx_in_place = false;
     bool page_verify = false; // LLAMA_KV_PAGER_VERIFY compares with pos_mask
 
     const llama_kv_cache_msa_context * mctx;
@@ -659,6 +664,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
         inp->pos_slot_i = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_ps, ns);
         ggml_set_input(inp->pos_slot_i);
+        inp->idx_in_place = msa_decode && ns == 1 && mctx_msa->pos_cells_in_order(&ubatch, n_ps);
 
         // page the K/V blocks when the cache layout allows it: one stream of unrotated F16 rows. a block is the
         // rows of one head group, as each group picks its own blocks
@@ -1127,10 +1133,12 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
                 if (msa_decode) {
                     // decode: batched over streams top-k + gather, one grouped FA
-                    // gather the indexer keys through the pos -> cell map
-                    ggml_tensor * ik3 = ggml_view_3d(ctx0, ik_kv, n_idx_dim, n_kv, ns,
+                    // the indexer keys by position: gathered through the pos -> cell map, or the rows of the cache
+                    // themselves where a cell holds the position of its number. the rows past the last position are
+                    // then old keys or zeros, which pos_mask hides like the unmapped positions of the gather
+                    ggml_tensor * ik3 = ggml_view_3d(ctx0, ik_kv, n_idx_dim, msa->idx_in_place ? n_ps : n_kv, ns,
                             ik_kv->nb[2], ik_kv->nb[3], 0);
-                    ggml_tensor * ikp = ggml_get_rows(ctx0, ik3, msa->pos_slot_i);   // [n_idx_dim, n_ps, ns]
+                    ggml_tensor * ikp = msa->idx_in_place ? ik3 : ggml_get_rows(ctx0, ik3, msa->pos_slot_i);   // [n_idx_dim, n_ps, ns]
                     ggml_tensor * iq4 = ggml_reshape_4d(ctx0, iq, n_idx_dim, Hd, 1, ns);
                     ggml_tensor * sc  = ggml_mul_mat(ctx0,
                             ggml_reshape_4d(ctx0, ikp, n_idx_dim, n_ps, 1, ns), iq4);

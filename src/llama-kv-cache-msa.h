@@ -145,6 +145,10 @@ public:
     void set_input_pos_slot(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_pos_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
+    // whether cell p holds position p for every position of the ubatch's first sequence, and the indexer cache
+    // gives the graph n_pos rows. the indexer keys of the positions below n_pos are then rows 0 to n_pos - 1
+    bool pos_cells_in_order(const llama_ubatch * ubatch, int64_t n_pos) const;
+
     // the cell of each position below n_pos in the ubatch's first sequence, -1 without a cell
     std::vector<int32_t> get_pos_cells(const llama_ubatch * ubatch, int64_t n_pos) const;
 

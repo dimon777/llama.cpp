@@ -365,6 +365,35 @@ void llama_kv_cache_msa_context::set_input_pos_slot(ggml_tensor * dst, const lla
     }
 }
 
+bool llama_kv_cache_msa_context::pos_cells_in_order(const llama_ubatch * ubatch, int64_t n_pos) const {
+    // a graph that is only measured has no sequence: the caller then takes the map, which needs more memory
+    if (ubatch->n_tokens == 0 || ubatch->pos == nullptr || ubatch->seq_id == nullptr) {
+        return false;
+    }
+
+    const llama_seq_id seq_id = ubatch->seq_id[0][0];
+
+    const auto & cells = kv->get_base()->get_cells(seq_id);
+
+    const llama_pos pos_max = cells.seq_pos_max(seq_id);
+
+    // every position from 0 on has a cell, and the sequence has no other cells
+    if (pos_max < 0 || cells.seq_pos_min(seq_id) != 0 || cells.seq_n_cells(seq_id) != (uint32_t) pos_max + 1) {
+        return false;
+    }
+    if ((uint32_t) pos_max >= cells.size() || (int64_t) get_idx()->get_n_kv() < n_pos) {
+        return false;
+    }
+
+    for (uint32_t j = 0; j <= (uint32_t) pos_max; ++j) {
+        if (cells.is_empty(j) || !cells.seq_has(j, seq_id) || cells.pos_get(j) != (llama_pos) j) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 std::vector<int32_t> llama_kv_cache_msa_context::get_pos_cells(const llama_ubatch * ubatch, int64_t n_pos) const {
     const llama_seq_id seq_id = ubatch->seq_id[0][0];
 
