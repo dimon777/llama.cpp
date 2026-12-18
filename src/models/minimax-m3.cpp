@@ -32,7 +32,22 @@ void llama_model_minimax_m3::load_arch_hparams(llama_model_loader & ml) {
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
         hparams.is_indexer_full_impl[il] = il >= hparams.n_layer_dense_lead;
     }
-    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false);
+    if (!ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false)) {
+        // some MiniMax-M3.1 GGUFs were written without the key although every layer has an indexer: a layer whose
+        // indexer weights are in the file attends sparsely
+        uint32_t n_found = 0;
+        for (uint32_t il = 0; il < hparams.n_layer_dense_lead && il < hparams.n_layer(); ++il) {
+            const std::string name = LLM_TN(arch)(LLM_TENSOR_INDEXER_Q_PROJ, "weight", il).str();
+            if (ml.get_tensor_meta(name.c_str()) != nullptr) {
+                hparams.is_indexer_full_impl[il] = 1;
+                n_found++;
+            }
+        }
+        if (n_found > 0) {
+            LLAMA_LOG_WARN("%s: the file has no indexer types, but indexer weights in %u of its %u leading dense layers: these layers attend sparsely\n",
+                    __func__, n_found, hparams.n_layer_dense_lead);
+        }
+    }
 
     msa_p = {
         /*.blk          =*/ (int) hparams.indexer_block_size,

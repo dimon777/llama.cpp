@@ -582,6 +582,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
             ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         }
+        // LLAMA_TEST_M3_ALL_SPARSE: the layout of MiniMax-M3.1, where the leading dense layers attend sparsely too
+        if (getenv("LLAMA_TEST_M3_ALL_SPARSE") != nullptr) {
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, std::vector<uint32_t>(n_layer, 1));
+        }
     }
     if (arch == LLM_ARCH_SENSENOVA_U1) {
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SPATIAL, 10000.0f);
