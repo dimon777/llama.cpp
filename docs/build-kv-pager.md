@@ -104,3 +104,27 @@ When a paged model starts with `LLAMA_KV_PAGER` set, the log has a line that beg
 ## Running
 
 The pager is off until `LLAMA_KV_PAGER` is set. The variables, the models that have a hook and the measured speeds are in MFlashKV's [DESIGN.md](https://github.com/dimon777/MFlashKV/blob/feat/amd-rdna4-support/DESIGN.md#open-weight-models-and-llamacpp) and [MODELS.md](https://github.com/dimon777/MFlashKV/blob/feat/amd-rdna4-support/MODELS.md). The `ssd:` store also needs MFlashKV's kernel module to hold the drive, which that repository's README describes.
+
+## Keeping up with upstream llama.cpp
+
+The pager is 2,875 added lines in 22 files on top of upstream (December 2026). Where they are decides how much work an upstream merge is:
+
+| Part | Lines added | Conflicts with upstream |
+|---|---|---|
+| The pager (`src/llama-kv-pager.cpp`, `.h`) and this page | 1,367 | Never: the files are ours alone |
+| MiniMax-M3 hook in `src/models/minimax-m3.cpp` | 873 | When upstream edits that file |
+| Qwen4 hook in `src/models/qwen4exp.cpp` and `models.h` | 276 | When upstream edits those files |
+| K/V cache window, memory classes, model and server glue | about 280 | When upstream edits the same functions |
+| GPU backend: the scheduler's input order, the row-list attention kernel on Radeon | 79 | When upstream edits the same functions |
+
+The merge of upstream `master` of 18 December 2026 (364 commits) conflicted in five files. Upstream had not touched `minimax-m3.cpp`. The largest conflict was the Qwen4 hook.
+
+Putting the whole pager behind a switch, so that upstream never has to be merged, was considered and not done. The last two rows change shared code that the pager cannot work without. And code in files of our own still calls llama.cpp's graph, K/V cache and attention functions, so a change to those breaks it whether or not git reports a conflict. A private copy of a model's graph would also stop receiving upstream's fixes to that model.
+
+### Open decisions
+
+These were set aside in December 2026. None is done.
+
+1. **Merge upstream rarely and on purpose.** Merge only when the fork needs something from upstream, for example before work on the DSpark draft head, whose code upstream is still changing. Each merge is checked on both GPU vendors before it becomes the main line.
+2. **Drop the Qwen4 hook if Qwen4 is no longer paged.** It is 276 lines, and it caused the largest conflict of the December merge. Qwen4 was the first model the pager ran and the pager's row verification is still tested with it, so dropping it also means moving that test to MiniMax-M3.
+3. **Move the MiniMax-M3 paged code into a file of its own, called from a few places in `minimax-m3.cpp`.** About a day of work including the checks. It pays off only once upstream starts editing `minimax-m3.cpp`, which it did not do between 7 and 18 December 2026.
