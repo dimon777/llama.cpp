@@ -119,6 +119,15 @@ std::unique_ptr<llm_graph_context> llama_model_minimax_m3::build_arch_graph(cons
     return std::make_unique<graph>(params);
 }
 
+// a ubatch of one token per stream selects its blocks in one pass over the indexer keys and gathers their rows
+// (decode). so do the few tokens of one paged stream, such as a sampled token and its drafts: every indexer head of
+// every token is then a column of one product, up to MSA_DECODE_COLS of them, which is 4 tokens of MiniMax-M3. a
+// larger ubatch is a part of a prompt and takes the batch path, which needs no mask per position and token
+static const int64_t MSA_DECODE_COLS = 16;
+static bool msa_is_decode(int64_t n_tps, int64_t ns, bool paged, int64_t n_idx_head) {
+    return n_tps == 1 || (paged && ns == 1 && n_tps*n_idx_head <= MSA_DECODE_COLS);
+}
+
 class llm_graph_input_msa : public llm_graph_input_i {
 public:
     llm_graph_input_msa(const llama_kv_cache_msa_context * mctx, int blk, int local) :
@@ -350,11 +359,15 @@ public:
 
         // the blocks that the token may pick go to the device caches now, and the graph is told where they are
         if (page_res_rows) {
-            GGML_ASSERT(n_tokens == 1 && page_fresh_cells == nullptr && page_res_rows->ne[0] == nblk);
+            GGML_ASSERT(page_fresh_cells == nullptr && page_res_rows->ne[0] == nblk);
             GGML_ASSERT(page_res_rows->ne[1] == (int64_t) page_res_dev.size()*hkv);
-            std::vector<int32_t> first(nblk);
-            for (int64_t b = 0; b < nblk; ++b) {
-                first[b] = blk_live[b] != 0.0f ? map[b*blk] : -1;
+            std::vector<int32_t> first(nblk, -1);
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                for (int64_t b = 0; b < nblk; ++b) {
+                    if (blk_live[i*nblk + b] != 0.0f) {
+                        first[b] = map[b*blk];
+                    }
+                }
             }
             float * res_rows = (float *) page_res_rows->data;
             llama_kv_pager_dev_resident_begin(page_res_pager);
@@ -408,7 +421,10 @@ public:
         const int64_t n_ps = GGML_PAD((int64_t) mctx_new->get_n_pos(), blk);
         const int64_t ns   = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
 
-        const bool decode = params.ubatch.n_tokens == ns;   // one token per stream
+        // a paged batch translates its picks to cells as decode does
+        const bool paged = paging && ns == 1 && (page_ring_idxs || page_ready(mctx_new, &params.ubatch, blk, n_ps));
+
+        const bool decode = params.ubatch.n_tokens % ns == 0 && msa_is_decode(params.ubatch.n_tokens/ns, ns, paged, n_idx_head);
 
         bool res = true;
 
@@ -420,10 +436,7 @@ public:
 
         res &= idx_in_place == (decode && ns == 1 && mctx_new->pos_cells_in_order(&params.ubatch, n_ps));
 
-        // a paged batch translates its picks to cells as decode does
-        const bool paged = paging && ns == 1 && (page_ring_idxs || page_ready(mctx_new, &params.ubatch, blk, n_ps));
-
-        // and selects without pos_mask, which only a comparison then needs
+        // a paged batch selects without pos_mask, which only a comparison then needs
         res &= sel_blk == (paged && !decode && sel_blk_ok);
         res &= (pos_mask != nullptr) == (!sel_blk || page_verify);
         if (pos_mask) {
@@ -477,6 +490,7 @@ public:
     llama_kv_pager *           page_res_pager = nullptr;
     std::vector<ggml_tensor *> page_res_dev;  // the K rows of the device cache of each sparse layer
     int  hkv    = 0;
+    int  n_idx_head = 0; // indexer heads, for msa_is_decode
     bool paging = false; // the graph has a K/V pager
     // a paged batch selects its blocks without pos_mask, whose size is the context times the ubatch: bias hides
     // the blocks a token cannot see. only where a token's own block is forced and the model has no sliding
@@ -638,7 +652,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
     ggml_tensor * msa_kqm = nullptr;
     ggml_tensor * msa_mf  = nullptr;   // F32 copy of the FA mask for the final mask add
     int64_t n_kv = 0, n_ps = 0, nblk = 0, ns = 1, n_tps = 0;
-    bool msa_decode = false;           // gather (1 token per stream) vs mask
+    bool msa_decode = false;           // gather (1 token per stream, or the few tokens of a paged stream) vs mask
     bool msa_paged  = false;           // attend through the K/V pager
     const int     blk = mm.msa_p.blk;
     const int64_t Hd  = hparams.indexer_n_head;   // one indexer head per GQA group
@@ -670,16 +684,15 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
         // the position axis covers every position currently in the cache and is padded to whole blocks
         n_ps = GGML_PAD((int64_t) mctx_msa->get_n_pos(), blk);
         nblk = n_ps / blk;
-        msa_decode = n_tps == 1;
 
         auto inp = std::make_unique<llm_graph_input_msa>(mctx_msa, blk, mm.msa_p.local);
+        inp->n_idx_head = (int) Hd;
 
         inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nblk, n_tokens);  // stream-grouped tokens
         ggml_set_input(inp->bias);
 
         inp->pos_slot_i = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_ps, ns);
         ggml_set_input(inp->pos_slot_i);
-        inp->idx_in_place = msa_decode && ns == 1 && mctx_msa->pos_cells_in_order(&ubatch, n_ps);
 
         // page the K/V blocks when the cache layout allows it: one stream of unrotated F16 rows. a block is the
         // rows of one head group, as each group picks its own blocks
@@ -737,7 +750,9 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
         if (n_ring > 0 && pager == nullptr) {
             GGML_ABORT("LLAMA_KV_PAGER_WINDOW is set, but the K/V pager did not start: see the error above, or unset the window");
         }
-        msa_paged = pager && (n_ring > 0 || llm_graph_input_msa::page_ready(mctx_msa, &ubatch, blk, n_ps));
+        msa_paged  = pager && (n_ring > 0 || llm_graph_input_msa::page_ready(mctx_msa, &ubatch, blk, n_ps));
+        msa_decode = msa_is_decode(n_tps, ns, msa_paged, Hd);
+        inp->idx_in_place = msa_decode && ns == 1 && mctx_msa->pos_cells_in_order(&ubatch, n_ps);
 
         inp->sel_blk_ok  = mm.msa_p.local >= 1 && hparams.swa_type == LLAMA_SWA_TYPE_NONE;
         inp->sel_blk     = msa_paged && !msa_decode && inp->sel_blk_ok;
@@ -779,11 +794,11 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     inp->page_tail_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, blk, n_tokens);
                 }
                 inp->page_tail_live = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, blk, n_tokens);
-                // a token that stores no block finds its blocks without a host operation, as long as the device
+                // a decode graph that stores no block finds its blocks without a host operation, as long as the device
                 // caches hold every finished block of their layers. comparing needs the host operation
                 const int64_t res_slots = (int64_t) llama_kv_pager_dev_slots(pager);
                 const int64_t res_blk   = page_hkv*page_dev_n_layers;   // slots that one position block takes on a device
-                const bool    res_ok    = inp->page_tail_devrow && n_tokens == 1 && !inp->page_verify && llama_kv_pager_dev_resident_enabled(pager);
+                const bool    res_ok    = inp->page_tail_devrow && msa_decode && !inp->page_verify && llama_kv_pager_dev_resident_enabled(pager);
                 if (res_ok) {
                     static bool said   = false;
                     static bool warned = false;
@@ -1154,19 +1169,25 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     ggml_tensor * ik3 = ggml_view_3d(ctx0, ik_kv, n_idx_dim, msa->idx_in_place ? n_ps : n_kv, ns,
                             ik_kv->nb[2], ik_kv->nb[3], 0);
                     ggml_tensor * ikp = msa->idx_in_place ? ik3 : ggml_get_rows(ctx0, ik3, msa->pos_slot_i);   // [n_idx_dim, n_ps, ns]
-                    ggml_tensor * iq4 = ggml_reshape_4d(ctx0, iq, n_idx_dim, Hd, 1, ns);
+                    // the tokens of the one stream share its keys, so the indexer heads of all of them are the columns
+                    // of one product: [n_ps, Hd, n_tokens]. several streams give one token each: [n_ps, Hd, 1, ns]
+                    const bool one = ns == 1;
+                    ggml_tensor * iqc = one ? ggml_reshape_2d(ctx0, iq, n_idx_dim, Hd*n_tokens) : ggml_reshape_4d(ctx0, iq, n_idx_dim, Hd, 1, ns);
                     ggml_tensor * sc  = ggml_mul_mat(ctx0,
-                            ggml_reshape_4d(ctx0, ikp, n_idx_dim, n_ps, 1, ns), iq4);
+                            ggml_reshape_4d(ctx0, ikp, n_idx_dim, n_ps, 1, ns), iqc);
                     // the reference computes the indexer scores in F32: https://github.com/huggingface/transformers/blob/0f53828e83f2212060233d2ea552cc76617b8712/src/transformers/models/minimax_m3_vl/modeling_minimax_m3_vl.py#L562
                     ggml_prec_set_acc(sc, GGML_PREC_F32);
+                    if (one) {
+                        sc = ggml_reshape_3d(ctx0, sc, n_ps, Hd, n_tokens);
+                    }
                     // unmapped positions come out -inf, so they can never rank into the top-k
                     sc = ggml_add(ctx0, sc,
-                            inp_view(msa->pos_mask, n_ps, 1, 1, ns));
+                            one ? inp_view(msa->pos_mask, n_ps, 1, n_tokens, 1) : inp_view(msa->pos_mask, n_ps, 1, 1, ns));
                     ggml_tensor * bs = ggml_pool_2d(ctx0, sc, GGML_OP_POOL_MAX, blk, 1, blk, 1, 0, 0);
                     cb(bs, "msa_bs", il);
 
                     ggml_tensor * bsf = ggml_add(ctx0, bs,
-                            inp_view(msa->bias, nblk, 1, 1, ns));
+                            one ? inp_view(msa->bias, nblk, 1, n_tokens, 1) : inp_view(msa->bias, nblk, 1, 1, ns));
                     ggml_tensor * idx = ggml_top_k(ctx0, bsf, K);   // position blocks
 
                     if (msa_paged) {
